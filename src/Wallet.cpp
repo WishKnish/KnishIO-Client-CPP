@@ -1,5 +1,6 @@
 #include "Wallet.h"
 
+#include "MlDsa.h"
 #include "utility.h"
 #include "crypto.h"
 #include "crypto_bigint.h"
@@ -368,6 +369,58 @@ Wallet::MlKemIdentity Wallet::deriveMlKemKeypair(int parameterSet) const {
     (void) parameterSet;
     throw std::runtime_error("ML-KEM not available");
 #endif
+}
+
+// ML-DSA-87 (FIPS 204) seed of this wallet. The tag keeps it from being a prefix of the ML-KEM
+// seed generateSecret(key, 128): SHAKE256 output is prefix-extendable.
+static const char *const ML_DSA_SEED_DOMAIN_TAG = "KnishIO-ML-DSA-87|";
+
+std::vector<uint8_t> Wallet::deriveMlDsaSeed() const {
+    if (key.empty()) {
+        return {};
+    }
+    std::string taggedKey = std::string(ML_DSA_SEED_DOMAIN_TAG) + key;
+    std::string seedHex = knishio::KnishIOClient::generateSecret(taggedKey, MlDsa87::SEED_BYTES * 2);
+    sodium_memzero(taggedKey.data(), taggedKey.size());
+    std::vector<uint8_t> seed(MlDsa87::SEED_BYTES);
+    const bool decoded = seedHex.size() == MlDsa87::SEED_BYTES * 2 &&
+        sodium_hex2bin(seed.data(), seed.size(), seedHex.data(), seedHex.size(), nullptr, nullptr, nullptr) == 0;
+    sodium_memzero(seedHex.data(), seedHex.size());
+    if (!decoded) {
+        sodium_memzero(seed.data(), seed.size());
+        throw std::runtime_error("KnishIO: ML-DSA-87 seed derivation failed");
+    }
+    return seed;
+}
+
+std::vector<uint8_t> Wallet::mldsaPublicKey() const {
+    std::vector<uint8_t> seed = deriveMlDsaSeed();
+    if (seed.empty()) {
+        throw std::runtime_error("KnishIO: wallet has no key for an ML-DSA-87 identity");
+    }
+    try {
+        std::vector<uint8_t> publicKey = MlDsa87::publicKeyFromSeed(seed);
+        sodium_memzero(seed.data(), seed.size());
+        return publicKey;
+    } catch (...) {
+        sodium_memzero(seed.data(), seed.size());
+        throw;
+    }
+}
+
+std::vector<uint8_t> Wallet::signMlDsa(const std::vector<uint8_t>& message) const {
+    std::vector<uint8_t> seed = deriveMlDsaSeed();
+    if (seed.empty()) {
+        throw std::runtime_error("KnishIO: wallet has no key for an ML-DSA-87 signature");
+    }
+    try {
+        std::vector<uint8_t> signature = MlDsa87::sign(seed, message);
+        sodium_memzero(seed.data(), seed.size());
+        return signature;
+    } catch (...) {
+        sodium_memzero(seed.data(), seed.size());
+        throw;
+    }
 }
 
 void Wallet::initializeMLKEM(int parameterSet) {

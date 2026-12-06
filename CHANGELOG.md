@@ -16,6 +16,25 @@ substantiate a detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Added
+
+- ML-DSA-87 (FIPS 204) signatures: `src/MlDsa.h` (installed) with `KnishIO::MlDsa87::publicKeyFromSeed`,
+  `sign` (pure, hedged: fresh randomness per signature; the private key is the 32-byte seed),
+  `signDeterministic` (FIPS 204 deterministic variant, `rnd` = 32 zero bytes; FIPS 204 recommends
+  hedged signing where side channels are a concern) and `verify`. Sign and verify take an optional
+  context string (default empty; at most `MlDsa87::CONTEXT_MAX_BYTES` = 255 bytes, longer throws
+  `std::invalid_argument` on sign and gives `false` on verify). The experimental
+  `Wallet::mldsaPublicKey()` / `Wallet::signMlDsa()` (hedged, empty context) derive the seed as
+  SHAKE256 over `"KnishIO-ML-DSA-87|"` + the wallet key (`std::runtime_error` for a wallet without a
+  key); the derivation is not a protocol commitment. The backend is the vendored
+  `external/mldsa-native` submodule (v2.1.0, `c9999d77`, portable C), or kcore when built with
+  `KNISHIO_USE_KCORE=ON` against kcore 0.3.0 or later. The new `MldsaVectors` test checks the shared
+  cross-SDK vectors (`tests/fixtures/mldsa-vectors.json`: key generation, deterministic, fixed-`rnd`
+  and context signatures, verification, wallet identity, NIST ACVP key-generation and verification
+  samples), and the new `mldsa_cli` test helper exposes the API to the cross-SDK ML-DSA matrix.
+  Clones need `git submodule update --init` for the new submodule. No molecule or wire format uses
+  ML-DSA.
+
 ## [2.4.0] — 2026-11-17
 
 ### Upgrade notes

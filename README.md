@@ -55,9 +55,11 @@ These libraries are resolved from the **host system** (via `pkg-config` / `find_
 
 The ML-KEM (FIPS 203) implementation, providing both ML-KEM-768 and ML-KEM-1024, is vendored as a git submodule at `external/mlkem-native`, pinned to **v1.2.0 (`0ba906cb`)** from [pq-code-package/mlkem-native](https://github.com/pq-code-package/mlkem-native). The pin is deliberate so local builds produce byte-identical ML-KEM keys to what CI ships and to the other KnishIO SDKs (cross-SDK crypto parity is asserted by the self-test's ML-KEM-768 and ML-KEM-1024 keygen vectors). The single-header `nlohmann/json` (`src/third_party/nlohmann/json.hpp`, v3.11.3) is likewise vendored. Do not bump either ad hoc — a `git status` showing `M external/mlkem-native` means the submodule has drifted from the pin (`git submodule update --init external/mlkem-native` restores it). Bump the crypto pin only for an upstream security fix, and only after the full self-test still passes byte-identically.
 
+ML-DSA-87 (FIPS 204) is vendored the same way at `external/mldsa-native`, pinned to **v2.1.0 (`c9999d77`)** from [pq-code-package/mldsa-native](https://github.com/pq-code-package/mldsa-native) and compiled as portable C for ML-DSA-87 only (`src/crypto/mldsa_native_unit.c`). `src/MlDsa.h` declares `KnishIO::MlDsa87::publicKeyFromSeed`, `sign` (hedged: fresh randomness per signature), `signDeterministic` (FIPS 204 deterministic variant; FIPS 204 recommends hedged signing where side channels are a concern) and `verify`; the private key is the 32-byte seed, signing is pure ML-DSA, and sign and verify take an optional context string of up to 255 bytes (`CONTEXT_MAX_BYTES`; longer throws `std::invalid_argument` on sign and gives `false` on verify). `Wallet::mldsaPublicKey()` and `Wallet::signMlDsa()` (experimental, hedged, empty context) derive the wallet's seed as SHAKE256 over `"KnishIO-ML-DSA-87|"` + the wallet key. Signing needs about 110 KiB of stack, close to musl's 128 KiB default thread stack; call it on a thread with at least 256 KiB. With `-DKNISHIO_USE_KCORE=ON` against kcore 0.3.0 or later ML-DSA runs in kcore instead (same mldsa-native code; the configure log prints `kcore: ML-DSA-87 through kcore`); an older kcore keeps the vendored build. The `MldsaVectors` test checks the shared cross-SDK vectors (`tests/fixtures/mldsa-vectors.json`); the `mldsa_cli` test helper drives the same API for the cross-SDK matrix; `git submodule update --init external/mldsa-native` restores a drifted pin.
+
 ### Build Instructions
 
-1. Clone (with the `external/mlkem-native` submodule) and build the SDK:
+1. Clone (with the `external/mlkem-native` and `external/mldsa-native` submodules) and build the SDK:
    ```bash
    git clone --recursive https://github.com/WishKnish/KnishIO-Client-CPP.git
    cd KnishIO-Client-CPP
@@ -82,8 +84,8 @@ The ML-KEM (FIPS 203) implementation, providing both ML-KEM-768 and ML-KEM-1024,
    ```
 
 5. Use the KnishIO Crypto Core (optional). With `-DKNISHIO_USE_KCORE=ON` the SDK links
-   kcore 0.2.1 statically and routes WOTS+ chains, wallet addresses (v1 and v2) and
-   ML-KEM-1024/768 through it. Point `CMAKE_PREFIX_PATH` at an extracted
+   kcore 0.2.1 statically and routes WOTS+ chains, wallet addresses (v1 and v2),
+   ML-KEM-1024/768 and, with Crypto Core 0.3.0 or later, ML-DSA-87 through it. Point `CMAKE_PREFIX_PATH` at an extracted
    `knishio-crypto-core-0.2.1-<platform>` package; configure prints
    `kcore: KnishIOCryptoCore 0.2.1`. Inputs kcore does not accept (anything
    but lowercase hex of the exact length) run the SDK's own code, so results are identical.

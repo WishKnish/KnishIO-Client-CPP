@@ -15,6 +15,19 @@
     },
     {
       "type": "library",
+      "group": "pq-code-package",
+      "name": "mldsa-native",
+      "version": "2.1.0",
+      "licenses": [{"expression": "Apache-2.0 OR ISC OR MIT"}],
+      "purl": "pkg:github/pq-code-package/mldsa-native@v2.1.0",
+      "externalReferences": [{"type": "vcs", "url": "https://github.com/pq-code-package/mldsa-native"}],
+      "properties": [
+        {"name": "knishio:commit", "value": "c9999d77599a9f0f0281ad745ad59a83f177b22c"},
+        {"name": "knishio:verify:submodule", "value": "external/mldsa-native"}
+      ]
+    },
+    {
+      "type": "library",
       "group": "WishKnish",
       "name": "KnishIO-Crypto-Core",
       "version": "0.2.1",

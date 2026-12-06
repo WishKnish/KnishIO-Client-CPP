@@ -63,6 +63,10 @@ private:
 	// other set when a ciphertext or hash share belongs to this wallet's other identity.
 	MlKemIdentity deriveMlKemKeypair(int parameterSet) const;
 
+	// ML-DSA-87 seed: SHAKE256 over "KnishIO-ML-DSA-87|" + key, 32 bytes. Empty when the wallet
+	// holds no key. Derived per call, never stored; the caller zeroizes it.
+	std::vector<uint8_t> deriveMlDsaSeed() const;
+
 	// AES-256-GCM helper methods for ML-KEM message encryption
 	std::vector<uint8_t> encryptWithSharedSecret(const std::vector<uint8_t>& message, const std::vector<uint8_t>& shared_secret);
 	std::vector<uint8_t> decryptWithSharedSecret(const std::vector<uint8_t>& encrypted_message, const std::vector<uint8_t>& shared_secret);
@@ -92,6 +96,12 @@ public:
 	// keeps the KEPT units. recipientUnitLists is parallel to recipientWallets.
 	void splitUnitsMulti(const std::vector<std::vector<std::string>> &recipientUnitLists, std::vector<Wallet> &recipientWallets, Wallet &remainderWallet);
 	std::string getTokenUnitsJson() const;
+
+	// ML-DSA-87 identity (FIPS 204) derived from this wallet's key; see MlDsa.h. Nothing is
+	// computed in the constructor or cached. Both throw std::runtime_error when the wallet holds
+	// no key.
+	std::vector<uint8_t> mldsaPublicKey() const;
+	std::vector<uint8_t> signMlDsa(const std::vector<uint8_t>& message) const;
 
 public:
 	std::string position;

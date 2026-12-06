@@ -126,11 +126,22 @@ include_directories("${CMAKE_CURRENT_BINARY_DIR}/include")
 set(MLKEM_NATIVE_SOURCES
     src/crypto/mlkem_native_multilevel.c
 )
+# mldsa-native v2.1.0 (FIPS 204), ML-DSA-87 only, portable C, prefix mldsa87. The unit selects its
+# configuration file by a path relative to mldsa-native's own sources and every other include is
+# relative and quoted, so it needs no include directory and cannot pick up mlkem-native's headers
+# of the same names (sys.h, common.h) through the global -I list above.
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/mldsa-native/mldsa/mldsa_native.c)
+    message(FATAL_ERROR "external/mldsa-native is missing: run `git submodule update --init external/mldsa-native`")
+endif()
+set(MLDSA_NATIVE_SOURCES
+    src/crypto/mldsa_native_unit.c
+)
 # Source files
 set(KNISHIO_SOURCES
     src/Atom.cpp
     src/Molecule.cpp
     src/Wallet.cpp
+    src/MlDsa.cpp
     src/TokenUnit.cpp
     src/crypto.cpp
     src/crypto_bigint.cpp
@@ -146,6 +157,7 @@ set(KNISHIO_SOURCES
     src/storage/SecretEnvelope.cpp
     src/storage/SecretStorageProvider.cpp
     ${MLKEM_NATIVE_SOURCES}
+    ${MLDSA_NATIVE_SOURCES}
 )
 
 # Create the main library (SHARED — the VERSION/SOVERSION properties below imply a .dylib;
@@ -249,9 +261,20 @@ endif()
 set(KNISHIO_CONFIG_DEPS "")
 if(KNISHIO_USE_KCORE)
     find_package(KnishIOCryptoCore 0.2.1 CONFIG REQUIRED)
+    # ML-DSA-87 entered kcore in 0.3.0; with an older kcore the vendored mldsa-native signs.
+    if(KnishIOCryptoCore_VERSION VERSION_GREATER_EQUAL 0.3.0)
+        set(KNISHIO_KCORE_HAS_MLDSA ON)
+        message(STATUS "kcore: ML-DSA-87 through kcore")
+    else()
+        set(KNISHIO_KCORE_HAS_MLDSA OFF)
+        message(STATUS "kcore: ML-DSA-87 through the vendored mldsa-native (kcore < 0.3.0)")
+    endif()
     foreach(_knishio_lib knishio-client-cpp knishio-client-cpp-static)
         target_link_libraries(${_knishio_lib} PRIVATE KnishIO::kcore-static)
         target_compile_definitions(${_knishio_lib} PRIVATE KNISHIO_HAVE_KCORE=1)
+        if(KNISHIO_KCORE_HAS_MLDSA)
+            target_compile_definitions(${_knishio_lib} PRIVATE KNISHIO_KCORE_HAS_MLDSA=1)
+        endif()
     endforeach()
     # kcore.h gives kcore_* default visibility, so without this the shared library would
     # re-export the whole kcore API next to the SDK's own.
@@ -326,6 +349,7 @@ install(FILES
     src/Atom.h
     src/AtomsNotFoundException.h
     src/KnishIOClient.h
+    src/MlDsa.h
     src/Molecule.h
     src/TokenUnit.h
     src/Wallet.h

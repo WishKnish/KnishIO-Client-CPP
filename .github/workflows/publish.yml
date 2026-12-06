@@ -205,6 +205,9 @@ jobs:
           echo "STAGE_NAME=$STAGE_NAME" >> "$GITHUB_ENV"
           cmake --install build --prefix "dist/$STAGE_NAME"
           cp LICENSE README.md "dist/$STAGE_NAME/"
+          mkdir -p "dist/$STAGE_NAME/share/licenses/knishio-client-cpp"
+          cp external/mlkem-native/LICENSE "dist/$STAGE_NAME/share/licenses/knishio-client-cpp/LICENSE-mlkem-native"
+          cp external/mldsa-native/LICENSE "dist/$STAGE_NAME/share/licenses/knishio-client-cpp/LICENSE-mldsa-native"
           # Bundle kcore at the same relative paths: the SDK links it statically, and the
           # installed KnishIOClientCPPConfig.cmake calls find_dependency(KnishIOCryptoCore),
           # which resolves from this prefix. kcore's export set imports both KnishIO::kcore

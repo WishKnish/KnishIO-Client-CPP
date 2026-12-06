@@ -187,6 +187,38 @@ set_tests_properties(LegacyMlkem768Compat PROPERTIES
     REQUIRED_FILES $<TARGET_FILE:legacy_mlkem768_compat>
 )
 
+# ML-DSA-87 against the shared cross-SDK vectors vendored at fixtures/mldsa-vectors.json (a
+# missing file fails): keygen, exact deterministic and fixed-rnd signatures through the internal
+# sign-with-rnd entry point, verification, and the wallet identity rule. The backend check makes
+# the kcore lane prove it signed with kcore.
+add_executable(mldsa_vectors mldsa_vectors.cpp)
+target_link_libraries(mldsa_vectors
+    PRIVATE knishio-client-cpp
+    PRIVATE Threads::Threads
+)
+target_compile_features(mldsa_vectors PRIVATE cxx_std_20)
+target_compile_definitions(mldsa_vectors PRIVATE
+    KNISHIO_MLDSA_VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mldsa-vectors.json"
+)
+if(KNISHIO_USE_KCORE AND KNISHIO_KCORE_HAS_MLDSA)
+    target_compile_definitions(mldsa_vectors PRIVATE KNISHIO_EXPECT_MLDSA_BACKEND="kcore")
+else()
+    target_compile_definitions(mldsa_vectors PRIVATE KNISHIO_EXPECT_MLDSA_BACKEND="mldsa-native")
+endif()
+set_target_properties(mldsa_vectors PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+add_test(
+    NAME MldsaVectors
+    COMMAND mldsa_vectors
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+set_tests_properties(MldsaVectors PROPERTIES
+    LABELS "crypto;pq;vectors;parity;signature"
+    TIMEOUT 120
+    REQUIRED_FILES $<TARGET_FILE:mldsa_vectors>
+)
+
 # The WOTS+ one-time signature must be byte-compatible with the other seven SDKs in BOTH
 # directions: C++ must produce the 1368-char base64 form they produce (chunked with ceil, so
 # chunks == atoms), and accept the signatures they emit — including the uncompressed 2048-hex
@@ -536,6 +568,18 @@ target_link_libraries(secret_storage_cli
 )
 target_compile_features(secret_storage_cli PRIVATE cxx_std_20)
 set_target_properties(secret_storage_cli PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+# ML-DSA-87 command-line helper for the cross-SDK matrix (scripts/mldsa-matrix.sh).
+add_executable(mldsa_cli mldsa_cli.cpp)
+target_link_libraries(mldsa_cli
+    PRIVATE knishio-client-cpp
+    PRIVATE Threads::Threads
+    PRIVATE OpenSSL::Crypto
+    PRIVATE PkgConfig::SODIUM
+)
+target_compile_features(mldsa_cli PRIVATE cxx_std_20)
+set_target_properties(mldsa_cli PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
