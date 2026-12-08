@@ -131,21 +131,21 @@ jobs:
 
       # The prebuilt packages are built with kcore (KNISHIO_USE_KCORE=ON) and bundle it, so a
       # consumer's find_package(KnishIOClientCPP) resolves kcore from the same prefix. The kcore
-      # package is the pinned 0.2.1 release asset, checked by sha256 before extraction. Source
+      # package is the pinned 0.5.0 release asset, checked by sha256 before extraction. Source
       # builds (the `source` job below) keep the default, KNISHIO_USE_KCORE=OFF.
-      - name: Fetch kcore 0.2.1 (sha256-pinned)
+      - name: Fetch kcore 0.5.0 (sha256-pinned)
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           case "$PLATFORM" in
-            linux-x86_64) TARGET=linux-x64-gnu;    SHA=0cab0482b62db7d1d755472daefbed7399d305d3f04056ac1abb62964d4c435e ;;
-            macos-arm64)  TARGET=darwin-universal; SHA=bfd7e0972c2b2b4367abfff6518d2bf09c1f8ed8d5b4a8eb83e1e15094f19170 ;;
+            linux-x86_64) TARGET=linux-x64-gnu;    SHA=9559a477a2a92bf5457c287243086c25b91d135ce0dc631b93a3bf5aafc7a153 ;;
+            macos-arm64)  TARGET=darwin-universal; SHA=d16927ad2354f720c57ab49ecd226f9b2380dbabc3ad5089f0441d9d15fc521f ;;
             *) echo "::error::no kcore package mapped for $PLATFORM"; exit 1 ;;
           esac
-          PKG="knishio-crypto-core-0.2.1-$TARGET"
+          PKG="knishio-crypto-core-0.5.0-$TARGET"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$PKG.tar.gz" \
-            "https://github.com/WishKnish/KnishIO-Crypto-Core/releases/download/0.2.1/$PKG.tar.gz"
+            "https://github.com/WishKnish/KnishIO-Crypto-Core/releases/download/0.5.0/$PKG.tar.gz"
           echo "$SHA  $RUNNER_TEMP/$PKG.tar.gz" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/kcore"
           tar -xzf "$RUNNER_TEMP/$PKG.tar.gz" -C "$RUNNER_TEMP/kcore" --strip-components=1
@@ -219,7 +219,7 @@ jobs:
           cp "$K/include/kcore.h" "$S/include/"
           cp -P "$K"/lib/libkcore.* "$S/lib/"
           cp "$K"/lib/cmake/KnishIOCryptoCore/* "$S/lib/cmake/KnishIOCryptoCore/"
-          cp "$K"/LICENSE* "$S/share/licenses/knishio-crypto-core/"
+          cp "$K"/LICENSE* "$K"/NOTICE "$S/share/licenses/knishio-crypto-core/"
 
       # Every consumer path of the package, run on a relocated copy of the stage: each
       # installed header compiles on its own, packaging/consumer/main.cpp builds with plain

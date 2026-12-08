@@ -84,13 +84,13 @@ ML-DSA-87 (FIPS 204) is vendored the same way at `external/mldsa-native`, pinned
    ```
 
 5. Use the KnishIO Crypto Core (optional). With `-DKNISHIO_USE_KCORE=ON` the SDK links
-   kcore 0.2.1 statically and routes WOTS+ chains, wallet addresses (v1 and v2),
+   kcore 0.5.0 statically and routes WOTS+ chains, wallet addresses (v1 and v2),
    ML-KEM-1024/768 and, with Crypto Core 0.3.0 or later, ML-DSA-87 through it. Point `CMAKE_PREFIX_PATH` at an extracted
-   `knishio-crypto-core-0.2.1-<platform>` package; configure prints
-   `kcore: KnishIOCryptoCore 0.2.1`. Inputs kcore does not accept (anything
+   `knishio-crypto-core-0.5.0-<platform>` package; configure prints
+   `kcore: KnishIOCryptoCore 0.5.0`. Inputs kcore does not accept (anything
    but lowercase hex of the exact length) run the SDK's own code, so results are identical.
    ```bash
-   cmake -S . -B build -DKNISHIO_USE_KCORE=ON -DCMAKE_PREFIX_PATH=/path/to/knishio-crypto-core-0.2.1-linux-arm64-gnu
+   cmake -S . -B build -DKNISHIO_USE_KCORE=ON -DCMAKE_PREFIX_PATH=/path/to/knishio-crypto-core-0.5.0-linux-arm64-gnu
    ```
 
    The prebuilt `knishio-client-cpp-<version>-<platform>.tar.gz` packages on the GitHub Releases

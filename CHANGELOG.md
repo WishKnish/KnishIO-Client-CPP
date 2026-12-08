@@ -16,6 +16,8 @@ substantiate a detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+## [2.5.0] — 2026-12-08
+
 ### Added
 
 - ML-DSA-87 (FIPS 204) signatures: `src/MlDsa.h` (installed) with `KnishIO::MlDsa87::publicKeyFromSeed`,
@@ -34,6 +36,15 @@ substantiate a detail, the entry says so instead of guessing.
   samples), and the new `mldsa_cli` test helper exposes the API to the cross-SDK ML-DSA matrix.
   Clones need `git submodule update --init` for the new submodule. No molecule or wire format uses
   ML-DSA.
+
+### Changed
+
+- Built and tested with Knish.IO Crypto Core 0.5.0 when `KNISHIO_USE_KCORE=ON` (was 0.2.1). CI and
+  the prebuilt release packages link the sha256-pinned 0.5.0 packages, so ML-DSA-87 runs in kcore
+  there (the configure log prints `kcore: ML-DSA-87 through kcore`). The `find_package` minimum
+  stays 0.2.1. kcore 0.5.0's native libraries embed a statically linked OpenSSL 3.5.9 libcrypto
+  (only `kcore_*` symbols are exported); the release packages ship its licence and kcore's NOTICE
+  under `share/licenses/knishio-crypto-core/` (`LICENSE-openssl.txt`, `NOTICE`).
 
 ## [2.4.0] — 2026-11-17
 
@@ -738,7 +749,8 @@ maturity at that point.
 
 `0.1.37` (2019) predates this SDK's modern line entirely. See the git history.
 
-[Unreleased]: https://github.com/WishKnish/KnishIO-Client-CPP/compare/2.4.0...HEAD
+[Unreleased]: https://github.com/WishKnish/KnishIO-Client-CPP/compare/2.5.0...HEAD
+[2.5.0]: https://github.com/WishKnish/KnishIO-Client-CPP/releases/tag/2.5.0
 [2.4.0]: https://github.com/WishKnish/KnishIO-Client-CPP/releases/tag/2.4.0
 [2.3.1]: https://github.com/WishKnish/KnishIO-Client-CPP/releases/tag/2.3.1
 [2.3.0]: https://github.com/WishKnish/KnishIO-Client-CPP/releases/tag/2.3.0
