@@ -134,8 +134,25 @@ public:
     /**
      * PQ-transport (Phase E): supply the decrypting wallet (the auth source wallet) + the
      * validator's advertised ML-KEM public key (base64). Set once at auth.
+     * With a pinned fingerprint (setValidatorKeyFingerprint) the key must strictly base64-decode
+     * to bytes whose lowercase hex SHA-256 equals the pin; otherwise this throws
+     * EncryptedTransportException and stores neither the wallet nor the key. An empty key counts
+     * as absent and is refused too while a fingerprint is pinned.
      */
     void setCipherContext(std::shared_ptr<KnishIO::Wallet> wallet, const std::string& serverPubKey);
+
+    /**
+     * Pin the validator's ML-KEM public key: the lowercase hex SHA-256 of the raw key bytes (the
+     * validator's kem_fingerprint). Accepts 64 hex characters in either case; std::nullopt clears
+     * the pin. Throws EncryptedTransportException for any other value.
+     */
+    void setValidatorKeyFingerprint(const std::optional<std::string>& fingerprint);
+
+    /**
+     * The lowercased fingerprint when `fingerprint` is 64 hex characters; throws
+     * EncryptedTransportException("validatorKeyFingerprint must be 64 hex characters") otherwise.
+     */
+    [[nodiscard]] static std::string checkedValidatorKeyFingerprint(const std::string& fingerprint);
     
     /**
      * Set custom header

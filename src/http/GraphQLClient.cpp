@@ -2,6 +2,7 @@
 #include "exception/KnishIOException.h"
 #include "third_party/nlohmann/json.hpp"
 #include "Wallet.h"
+#include "utility.h"
 #include <sstream>
 #include <thread>
 #include <mutex>
@@ -9,7 +10,9 @@
 #include <cstring>
 #include <regex>
 #include <algorithm>
+#include <cctype>
 #include <sodium.h>
+#include <openssl/evp.h>
 
 namespace knishio {
 namespace http {
@@ -67,6 +70,23 @@ bool shouldEncryptRequest(const GraphQLClient::Request& request) {
     return true;
 }
 
+// The validator's kem_fingerprint rule: lowercase hex SHA-256 of the raw ML-KEM key bytes. The
+// key must be canonical standard base64 (fromBase64 is lenient, so a decode that does not
+// re-encode to the same string is refused); an invalid encoding yields "" and never matches.
+std::string kemFingerprint(const std::string& keyBase64) {
+    const std::vector<uint8_t> raw = fromBase64(keyBase64);
+    if (raw.empty() || toBase64(raw) != keyBase64) {
+        return {};
+    }
+    std::vector<unsigned char> digest(EVP_MAX_MD_SIZE);
+    unsigned int digestLen = 0;
+    if (EVP_Digest(raw.data(), raw.size(), digest.data(), &digestLen, EVP_sha256(), nullptr) != 1) {
+        return {};
+    }
+    digest.resize(digestLen);
+    return toHexString(digest);
+}
+
 } // anonymous namespace
 
 // Implementation class
@@ -84,6 +104,7 @@ public:
     bool cipherEnabled = false;
     std::optional<std::string> serverPubKey;        // validator's advertised ML-KEM pubkey (base64)
     std::shared_ptr<KnishIO::Wallet> cipherWallet;  // the auth source wallet that decrypts responses
+    std::optional<std::string> validatorKeyFingerprint;  // pinned SHA-256 of the validator's key (lowercase hex)
 
     // Statistics
     mutable std::mutex statsMutex;
@@ -504,8 +525,37 @@ void GraphQLClient::setEncryption(bool encrypt) {
 }
 
 void GraphQLClient::setCipherContext(std::shared_ptr<KnishIO::Wallet> wallet, const std::string& serverPubKey) {
+    // Check before storing anything: a refused key (and the wallet paired with it) never lands.
+    if (pImpl_->validatorKeyFingerprint.has_value()) {
+        if (serverPubKey.empty()) {
+            throw EncryptedTransportException("Validator sent no ML-KEM key; a fingerprint is pinned");
+        }
+        if (kemFingerprint(serverPubKey) != pImpl_->validatorKeyFingerprint.value()) {
+            throw EncryptedTransportException("Validator ML-KEM key does not match the pinned fingerprint");
+        }
+    }
     pImpl_->cipherWallet = std::move(wallet);
     pImpl_->serverPubKey = serverPubKey;
+}
+
+void GraphQLClient::setValidatorKeyFingerprint(const std::optional<std::string>& fingerprint) {
+    if (fingerprint.has_value()) {
+        pImpl_->validatorKeyFingerprint = checkedValidatorKeyFingerprint(fingerprint.value());
+    } else {
+        pImpl_->validatorKeyFingerprint.reset();
+    }
+}
+
+std::string GraphQLClient::checkedValidatorKeyFingerprint(const std::string& fingerprint) {
+    if (fingerprint.size() != 64
+        || !std::all_of(fingerprint.begin(), fingerprint.end(),
+                        [](unsigned char c) { return std::isxdigit(c) != 0; })) {
+        throw EncryptedTransportException("validatorKeyFingerprint must be 64 hex characters");
+    }
+    std::string lowered = fingerprint;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lowered;
 }
 
 void GraphQLClient::clearAuthToken() {

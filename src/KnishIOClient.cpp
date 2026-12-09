@@ -47,6 +47,7 @@ public:
             if (config.insecureTls) {
                 httpClient->setVerifySSL(false);
             }
+            httpClient->setValidatorKeyFingerprint(config.validatorKeyFingerprint);
         }
     }
 
@@ -113,6 +114,11 @@ KnishIOClient::Builder& KnishIOClient::Builder::mlKemParameterSet(int parameterS
 
 KnishIOClient::Builder& KnishIOClient::Builder::otsVersion(int version) {
     config_.otsVersion = Wallet::checkedOtsVersion(version);
+    return *this;
+}
+
+KnishIOClient::Builder& KnishIOClient::Builder::validatorKeyFingerprint(const std::string& fingerprint) {
+    config_.validatorKeyFingerprint = http::GraphQLClient::checkedValidatorKeyFingerprint(fingerprint);
     return *this;
 }
 
@@ -1133,6 +1139,18 @@ KnishIOClient::requestAuthToken(const std::optional<std::string>& secret,
                 if (pm.contains("payload") && pm["payload"].is_string()) {
                     try {
                         nlohmann::json payload = nlohmann::json::parse(pm["payload"].get<std::string>());
+                        // PQ-transport Phase E: plumb the validator's advertised ML-KEM pubkey (payload
+                        // "key") + the auth source wallet (its walletPubkey is what the validator
+                        // encrypts CipherHash responses to) into the transport, then set the session
+                        // encryption flag to match the requested mode. This runs before the token is
+                        // bound: with a pinned fingerprint, a mismatched or absent key throws here and
+                        // the refused sign-in leaves neither its key nor its token behind.
+                        if (payload.contains("key") && payload["key"].is_string()) {
+                            pImpl_->httpClient->setCipherContext(
+                                std::make_shared<Wallet>(source), payload["key"].get<std::string>());
+                        } else if (pImpl_->config.validatorKeyFingerprint.has_value()) {
+                            pImpl_->httpClient->setCipherContext(std::make_shared<Wallet>(source), "");
+                        }
                         if (payload.contains("token") && payload["token"].is_string()) {
                             std::string jwt = payload["token"].get<std::string>();
                             if (pImpl_->authToken) {
@@ -1142,15 +1160,11 @@ KnishIOClient::requestAuthToken(const std::optional<std::string>& secret,
                             pImpl_->httpClient->setAuthToken(jwt);
                             sodium_memzero(jwt.data(), jwt.size());
                         }
-                        // PQ-transport Phase E: plumb the validator's advertised ML-KEM pubkey (payload
-                        // "key") + the auth source wallet (its walletPubkey is what the validator
-                        // encrypts CipherHash responses to) into the transport, then set the session
-                        // encryption flag to match the requested mode.
-                        if (payload.contains("key") && payload["key"].is_string()) {
-                            pImpl_->httpClient->setCipherContext(
-                                std::make_shared<Wallet>(source), payload["key"].get<std::string>());
-                        }
                         pImpl_->httpClient->setEncryption(encrypt);
+                    } catch (const http::EncryptedTransportException&) {
+                        // A key refused against the pinned fingerprint must reach the caller, not
+                        // read as an unparseable payload.
+                        throw;
                     } catch (const std::exception&) {
                         // payload not parseable (e.g. a rejected molecule) -> leave authToken unset
                     }

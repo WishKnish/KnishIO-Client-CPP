@@ -16,6 +16,15 @@ substantiate a detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Added
+
+- Validator key pin: `Config::validatorKeyFingerprint`, `Builder::validatorKeyFingerprint()` and
+  `GraphQLClient::setValidatorKeyFingerprint()` (64 hex characters, the lowercase hex SHA-256 of the
+  validator's raw ML-KEM public key, as the validator computes its `kem_fingerprint`). With a pin
+  set, `setCipherContext` throws `EncryptedTransportException` for a key that is absent, not
+  canonical base64 or of another fingerprint, and the sign-in rethrows it before the token is
+  stored. Without it, any key is accepted as before.
+
 ## [2.5.0] — 2026-12-08
 
 ### Added

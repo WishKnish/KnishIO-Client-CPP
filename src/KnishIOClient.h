@@ -72,6 +72,7 @@ public:
         std::chrono::milliseconds retryDelay{1000};      ///< Delay between retries
         int mlKemParameterSet = 1024;                     ///< ML-KEM parameter set (1024 default, 768 step-back)
         int otsVersion = 2;                               ///< OTS version of the keys the client creates from its secret (2 default, or 1)
+        std::optional<std::string> validatorKeyFingerprint; ///< Pinned SHA-256 (64 hex) of the validator's ML-KEM key; unset = no pin
     };
 
     /**
@@ -104,6 +105,10 @@ public:
         // OTS version of the keys the client creates from its secret: 2 (default) or 1. Throws
         // std::invalid_argument for any other value.
         Builder& otsVersion(int version = 2);
+        // Pin the validator's ML-KEM key: the hex SHA-256 of its raw bytes (64 hex characters,
+        // either case). A sign-in whose advertised key does not match is refused. Throws
+        // http::EncryptedTransportException for any other value.
+        Builder& validatorKeyFingerprint(const std::string& fingerprint);
         
         [[nodiscard]] std::unique_ptr<KnishIOClient> build() const;
         
