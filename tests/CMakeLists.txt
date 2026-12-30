@@ -534,6 +534,39 @@ set_tests_properties(ClientOperations PROPERTIES
     REQUIRED_FILES $<TARGET_FILE:client_operations>
 )
 
+# Writes against a loopback validator that loses or spoils its replies (fault_validator.h).
+# WriteFaults: failed ContinuID reads, single dispatch, agreeing results. WriteRecovery: unknown
+# outcomes, recovery handles, resolveOutcome and resubmit. No network.
+foreach(_write_test "WriteFaults;write_faults" "WriteRecovery;write_recovery")
+    list(GET _write_test 0 _name)
+    list(GET _write_test 1 _target)
+    add_executable(${_target} ${_target}.cpp)
+    target_link_libraries(${_target}
+        PRIVATE knishio-client-cpp-static
+        PRIVATE Threads::Threads
+        PRIVATE OpenSSL::Crypto
+    )
+    target_compile_features(${_target} PRIVATE cxx_std_20)
+    set_target_properties(${_target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    add_test(NAME ${_name} COMMAND ${_target} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(${_name} PROPERTIES
+        LABELS "client;recovery;unit"
+        TIMEOUT 240
+        REQUIRED_FILES $<TARGET_FILE:${_target}>
+    )
+endforeach()
+
+# WriteRecovery counts signatures, not only requests: src/Molecule.cpp is compiled into the test with
+# sign() wrapped, with the static library's own compile definitions.
+target_sources(write_recovery PRIVATE signature_recorder.cpp)
+target_compile_definitions(write_recovery PRIVATE
+    $<TARGET_PROPERTY:knishio-client-cpp-static,COMPILE_DEFINITIONS>)
+if(KNISHIO_USE_KCORE)
+    target_link_libraries(write_recovery PRIVATE KnishIO::kcore-static)
+endif()
+
 # Secret Storage envelope encryption tests
 add_executable(test_secret_storage test_secret_storage.cpp)
 target_link_libraries(test_secret_storage

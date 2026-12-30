@@ -147,6 +147,7 @@ set(KNISHIO_SOURCES
     src/crypto_bigint.cpp
     src/utility.cpp
     src/KnishIOClient.cpp
+    src/Recovery.cpp
     src/http/GraphQLClient.cpp
     src/response/Response.cpp
     src/query/Query.cpp
@@ -351,6 +352,7 @@ install(FILES
     src/KnishIOClient.h
     src/MlDsa.h
     src/Molecule.h
+    src/Recovery.h
     src/TokenUnit.h
     src/Wallet.h
     src/crypto.h

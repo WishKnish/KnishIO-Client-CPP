@@ -9,6 +9,7 @@
 #include <utility>
 #include <random>
 #include <functional>
+#include "Recovery.h"
 #include "TokenUnit.h"
 
 // Forward declarations for KnishIO namespace classes
@@ -198,6 +199,56 @@ public:
 
     // Molecule operations
     
+    // Every operation that sends a signed molecule (all writes below, and requestAuthToken) sends
+    // it once and reports one of:
+    //  - accepted: isSuccess() and isAccepted() / isCreated() are true;
+    //  - rejected by the ledger: getError(), and getRecoveryHandle() in case the reason was
+    //    temporary (the validator was catching up or out of storage, the cell was inactive);
+    //  - signed but not sent (the connection failed), or refused before execution (HTTP 400, 401,
+    //    403, 404, 413, 429): getError(), and getRecoveryHandle() to send the same molecule with
+    //    resubmit(). Where such a failure is thrown instead, recoveryHandleOf(exception) gives it;
+    //  - unknown: isOutcomeUnknown() is true, the reply was lost or unusable and the molecule may
+    //    be on the ledger. Store the response's getRecoveryHandle(), then use resolveOutcome() or
+    //    resubmit().
+    // A signature spends its one-time signing position, whatever happens to the molecule. As long as
+    // the process runs, no client in it signs another molecule there, not even one started at the
+    // same moment: until the validator reports another position, a write or login returns an error,
+    // with the earlier molecule's handle while that is undecided. Other processes, and this one after
+    // a restart, do not know about it unless they are given the handle.
+    // A write whose ContinuID head cannot be read throws ContinuIdException and signs nothing.
+
+    /**
+     * Ask the validator what became of a molecule with an unknown outcome. It never logs in, signs
+     * or submits, and works without a session. A pending molecule is finished by the validator, so
+     * ask again. After an accepted login call requestAuthToken() again for a new token.
+     *
+     * The recovery secret is sent only over https, to a loopback host, or inside the encrypted
+     * transport; otherwise, and on validators without recovery support, the session (if any) is
+     * used to read the molecule's status.
+     * @param handle The recovery handle; throws ValidationException when it is incomplete or
+     *               belongs to another validator than this client's
+     * @return Future containing the outcome; MoleculeOutcome::Unknown is not a rejection
+     */
+    [[nodiscard]] std::future<ResolvedOutcome> resolveOutcome(const RecoveryHandle& handle);
+
+    /**
+     * Send the identical signed molecule of an unknown outcome, a refused request or a failed
+     * connection, once. Safe because the bytes, and so the one-time signature, are the same. A reply
+     * that says the molecule already exists is again an unknown outcome: use resolveOutcome(). When
+     * this attempt is not executed (HTTP 4xx, connection refused), nothing has changed, so keep the
+     * handle.
+     *
+     * Without a session, or with an expired one, a molecule other than a login is sent under a
+     * session made for it: the client signs in from a fresh AUTH wallet (this needs the secret), sends
+     * the molecule and drops the session, so call requestAuthToken() before the next operation. If
+     * that sign-in fails the molecule is not sent. If the outcome of a sign-in is itself unknown, its
+     * handle is returned instead and has to be resolved first.
+     * @param handle As for resolveOutcome()
+     * @return Future containing the ProposeMolecule response
+     */
+    [[nodiscard]] std::future<std::unique_ptr<response::ResponseProposeMolecule>>
+    resubmit(const RecoveryHandle& handle);
+
     /**
      * Create a new molecule for transaction composition (mirrors JS createMolecule)
      *
@@ -405,8 +456,11 @@ public:
      *
      * A returning user (the bundle's ContinuId(token: USER) names a USER wallet this secret
      * derives) signs from that ContinuID pointer, so the validator issues a proven token; a first
-     * login, or one with no usable pointer, signs from a fresh AUTH wallet. A rejected
-     * pointer-signed login falls back once to the AUTH wallet (at most two auth molecules).
+     * login (the validator answers that there is no pointer) signs from a fresh AUTH wallet. A
+     * pointer-signed login that the ledger rejected falls back once to the AUTH wallet (at most two
+     * auth molecules); so does a login while the pointer still names a position whose molecule was
+     * rejected. A pointer that cannot be read or is not this secret's USER wallet is
+     * returned as the error, and nothing is signed.
      * @param secret Optional secret (uses client secret if not provided)
      * @param cellSlug Optional cell slug
      * @param encrypt Whether to encrypt the communication
@@ -471,6 +525,11 @@ private:
     [[nodiscard]] std::string getRandomUri() const;
     void log(const std::string& level, const std::string& message) const;
     void ensureAuthenticated() const;
+    [[nodiscard]] bool hasLiveSession();
+    // Signs and proposes one U-isotope authorization molecule from `source` and, when the validator
+    // accepts it, binds the issued token to this client.
+    [[nodiscard]] std::unique_ptr<response::ResponseRequestAuthorization>
+    authorizeFrom(const KnishIO::Wallet& source, const std::string& cell, bool encrypt);
     void validateConfig() const;
 
     // Live-wiring helpers (slice 4): sign + submit a molecule via ProposeMolecule, and resolve a
@@ -480,8 +539,11 @@ private:
     // caller-built molecule, passes false.
     [[nodiscard]] std::unique_ptr<response::ResponseProposeMolecule> submitMolecule(KnishIO::Molecule& mol, bool checkBeforeSend = true);
     // The USER wallet at the bundle's live ContinuID head, at the OTS version its ledger address was
-    // derived at; a fresh USER wallet at the client's version when the bundle has no ContinuID.
-    // Throws WalletException when neither version derives the head's address from the secret.
+    // derived at; std::nullopt when the validator says the bundle has no ContinuID. Throws
+    // ContinuIdException when the head cannot be read or is not a usable USER wallet of the bundle,
+    // and WalletException when neither OTS version derives its address from the secret.
+    [[nodiscard]] std::optional<KnishIO::Wallet> continuIdHeadWallet(const std::string& bundle, int mlKemParameterSet);
+    // As continuIdHeadWallet; a fresh USER wallet at the client's version without a ContinuID.
     [[nodiscard]] KnishIO::Wallet continuIdSourceWallet(const std::string& bundle, int mlKemParameterSet);
 
     // The OTS version of one of this client's own ledger wallets (token, position, address): the

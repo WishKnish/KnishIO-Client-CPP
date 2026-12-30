@@ -47,6 +47,50 @@ std::pair<std::string, std::string> parseOperation(const std::string& query) {
     return {type, name};
 }
 
+// Whether a GraphQL document contains a mutation: the word at the top level, outside comments,
+// strings, arguments and selections. An operation that is only named "mutation" counts too, which
+// costs a query its retries and nothing else.
+bool containsMutation(const std::string& document) {
+    int depth = 0;
+    for (size_t i = 0; i < document.size();) {
+        const char c = document[i];
+        if (c == '#') {
+            i = document.find_first_of("\r\n", i);
+            if (i == std::string::npos) return false;
+        } else if (c == '"') {
+            const std::string quote = document.compare(i, 3, "\"\"\"") == 0 ? "\"\"\"" : "\"";
+            i += quote.size();
+            while (i < document.size() && document.compare(i, quote.size(), quote) != 0) {
+                i += document[i] == '\\' ? 2 : 1;
+            }
+            i += quote.size();
+        } else if (std::isalpha(static_cast<unsigned char>(c)) != 0 || c == '_') {
+            const size_t start = i;
+            while (i < document.size()
+                   && (std::isalnum(static_cast<unsigned char>(document[i])) != 0 || document[i] == '_')) {
+                ++i;
+            }
+            if (depth == 0 && document.compare(start, i - start, "mutation") == 0) return true;
+        } else {
+            if (c == '{' || c == '(' || c == '[') ++depth;
+            if (c == '}' || c == ')' || c == ']') --depth;
+            ++i;
+        }
+    }
+    return false;
+}
+
+#if LIBCURL_VERSION_NUM >= 0x075000
+// libcurl calls this on a ready connection, just before it sends a request. The first call marks
+// the request as sent; a second one would be a resend and is refused.
+int allowOneRequest(void* sent, char*, char*, int, int) {
+    bool& flag = *static_cast<bool*>(sent);
+    if (flag) return CURL_PREREQFUNC_ABORT;
+    flag = true;
+    return CURL_PREREQFUNC_OK;
+}
+#endif
+
 // Whether an outgoing request should be wrapped in CipherHash. Bypass (plaintext): __schema/
 // ContinuId queries, the AccessToken mutation, and the U-isotope ProposeMolecule (auth bootstrap —
 // the key exchange itself can't be encrypted). Mirrors the validator/other-SDK bypass set.
@@ -218,7 +262,7 @@ std::future<GraphQLClient::Response> GraphQLClient::query(
         Request request;
         request.query = query;
         request.variables = variables;
-        return executeWithRetry(request);
+        return executeWithRetry(request, false);
     });
 }
 
@@ -230,21 +274,51 @@ std::future<GraphQLClient::Response> GraphQLClient::mutate(
         Request request;
         request.query = mutation;
         request.variables = variables;
-        return executeWithRetry(request);
+        return executeWithRetry(request, true);
     });
+}
+
+GraphQLClient::Dispatch GraphQLClient::dispatch(const std::string& mutation,
+                                                const nlohmann::json& variables,
+                                                const nlohmann::json& extensions) {
+    Request request;
+    request.query = mutation;
+    request.variables = variables;
+    const nlohmann::json body = {{"query", mutation}, {"variables", variables}, {"extensions", extensions}};
+
+    Dispatch result;
+    result.response.statusCode = 0;
+    try {
+        result.response = executeInternal(request, body.dump(), true, result.sent);
+    } catch (const EncryptedTransportException& e) {
+        if (!result.sent) {
+            throw;
+        }
+        result.response.error = e.what();
+    } catch (const std::exception& e) {
+        result.response.error = e.what();
+    }
+    pImpl_->lastRequestSucceeded = result.response.isSuccess();
+    if (!result.response.isSuccess()) {
+        pImpl_->failedRequests++;
+    }
+    return result;
 }
 
 std::future<GraphQLClient::Response> GraphQLClient::execute(const Request& request) {
     return std::async(std::launch::async, [this, request]() {
-        return executeWithRetry(request);
+        return executeWithRetry(request, containsMutation(request.query));
     });
 }
 
-GraphQLClient::Response GraphQLClient::executeWithRetry(const Request& request) {
+// Retries queries only: after a lost reply a mutation may already have been executed.
+GraphQLClient::Response GraphQLClient::executeWithRetry(const Request& request, bool mutation) {
     Response lastResponse;
     auto delay = pImpl_->retryConfig.initialDelay;
+    const int maxRetries = mutation ? 0 : pImpl_->retryConfig.maxRetries;
+    bool sent = false;
     
-    for (int attempt = 0; attempt <= pImpl_->retryConfig.maxRetries; ++attempt) {
+    for (int attempt = 0; attempt <= maxRetries; ++attempt) {
         if (attempt > 0) {
             // Wait before retry
             std::this_thread::sleep_for(delay);
@@ -262,15 +336,15 @@ GraphQLClient::Response GraphQLClient::executeWithRetry(const Request& request) 
         }
         
         try {
-            lastResponse = executeInternal(request);
+            lastResponse = executeInternal(request, request.toJsonString(), mutation, sent);
             
             if (lastResponse.isSuccess()) {
                 pImpl_->lastRequestSucceeded = true;
                 return lastResponse;
             }
             
-            // Don't retry on client errors (4xx)
-            if (lastResponse.statusCode >= 400 && lastResponse.statusCode < 500) {
+            // Don't retry on redirects (never followed) or client errors (4xx)
+            if (lastResponse.statusCode >= 300 && lastResponse.statusCode < 500) {
                 pImpl_->failedRequests++;
                 pImpl_->lastRequestSucceeded = false;
                 return lastResponse;
@@ -291,7 +365,7 @@ GraphQLClient::Response GraphQLClient::executeWithRetry(const Request& request) 
     
     if (!lastResponse.error.has_value()) {
         lastResponse.error = "Request failed after " + 
-                            std::to_string(pImpl_->retryConfig.maxRetries) + " retries";
+                            std::to_string(maxRetries) + " retries";
     }
     
     return lastResponse;
@@ -326,12 +400,15 @@ size_t GraphQLClient::headerCallback(char* buffer, size_t size, size_t nitems, v
     return totalSize;
 }
 
-curl_slist* GraphQLClient::setupRequestHeaders(CURL* curl, const Request& request) {
+curl_slist* GraphQLClient::setupRequestHeaders(CURL* curl, bool once) {
     struct curl_slist* headers = nullptr;
     
     // Add content type
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, "Accept: application/json");
+    if (once) {
+        headers = curl_slist_append(headers, "Expect:");   // never send Expect: 100-continue
+    }
     
     // Add authorization token if present (the validator reads the X-Auth-Token header,
     // not Authorization: Bearer — matches the JS/TS/all-SDK convention).
@@ -353,7 +430,8 @@ curl_slist* GraphQLClient::setupRequestHeaders(CURL* curl, const Request& reques
     return headers;
 }
 
-GraphQLClient::Response GraphQLClient::executeInternal(const Request& request) {
+GraphQLClient::Response GraphQLClient::executeInternal(const Request& request, const std::string& body,
+                                                       bool once, bool& sent) {
     pImpl_->totalRequests++;
     
     CURL* curl = pImpl_->getCurlHandle();
@@ -394,15 +472,14 @@ GraphQLClient::Response GraphQLClient::executeInternal(const Request& request) {
         if (!pImpl_->serverPubKey.has_value() || pImpl_->serverPubKey->empty()) {
             throw EncryptedTransportException("Server public key missing.");
         }
-        std::string envelope = pImpl_->cipherWallet->encryptStringML(
-            request.toJsonString(), pImpl_->serverPubKey.value());
+        std::string envelope = pImpl_->cipherWallet->encryptStringML(body, pImpl_->serverPubKey.value());
         Request wrapped;
         wrapped.query = CIPHER_HASH_QUERY;
         wrapped.variables = nlohmann::json{{"Hash", envelope}};
         postData = wrapped.toJsonString();
         encryptedRequest = true;
     } else {
-        postData = request.toJsonString();
+        postData = body;
     }
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postData.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, postData.length());
@@ -420,12 +497,25 @@ GraphQLClient::Response GraphQLClient::executeInternal(const Request& request) {
     // Set verbose mode
     curl_easy_setopt(curl, CURLOPT_VERBOSE, pImpl_->verbose ? 1L : 0L);
     
-    // Enable HTTP/2
-    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
+    if (once) {
+        // libcurl resends a request by itself when a reused connection closes without a reply, when
+        // an HTTP/2 stream is refused, and when `Expect: 100-continue` is answered with 417. A new
+        // HTTP/1.1 connection without Expect (setupRequestHeaders) rules out all three, and keeps
+        // an idle connection the validator has already closed from losing the request.
+        curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+#if LIBCURL_VERSION_NUM >= 0x075000
+        curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, allowOneRequest);
+        curl_easy_setopt(curl, CURLOPT_PREREQDATA, &sent);
+#endif
+    } else {
+        // Enable HTTP/2
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
+    }
     
-    // Follow redirects (max 3)
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+    // Never follow a redirect: the token, the recovery secret and the answer that decides where the
+    // client signs must not pass to another host.
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     
     // SSL/TLS options (verifySSL=false allows self-signed dev validators)
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, pImpl_->verifySSL ? 1L : 0L);
@@ -443,10 +533,16 @@ GraphQLClient::Response GraphQLClient::executeInternal(const Request& request) {
         }
         curl_slist_free_all(list);
     };
-    std::unique_ptr<curl_slist, decltype(headersCleanup)> headers(setupRequestHeaders(curl, request), headersCleanup);
+    std::unique_ptr<curl_slist, decltype(headersCleanup)> headers(setupRequestHeaders(curl, once), headersCleanup);
     
     // Perform request
     CURLcode res = curl_easy_perform(curl);
+#if LIBCURL_VERSION_NUM < 0x075000
+    // Without the callback only these errors prove that nothing was sent.
+    sent = res != CURLE_COULDNT_RESOLVE_HOST && res != CURLE_COULDNT_RESOLVE_PROXY
+        && res != CURLE_COULDNT_CONNECT && res != CURLE_URL_MALFORMAT && res != CURLE_UNSUPPORTED_PROTOCOL
+        && res != CURLE_SSL_CONNECT_ERROR && res != CURLE_PEER_FAILED_VERIFICATION;
+#endif
     
     if (res != CURLE_OK) {
         response.statusCode = 0;
@@ -522,6 +618,10 @@ void GraphQLClient::setAuthToken(const std::string& token) {
 
 void GraphQLClient::setEncryption(bool encrypt) {
     pImpl_->cipherEnabled = encrypt;
+}
+
+bool GraphQLClient::isEncrypted() const noexcept {
+    return pImpl_->cipherEnabled;
 }
 
 void GraphQLClient::setCipherContext(std::shared_ptr<KnishIO::Wallet> wallet, const std::string& serverPubKey) {

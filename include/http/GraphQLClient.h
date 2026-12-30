@@ -98,7 +98,8 @@ public:
         const std::optional<nlohmann::json>& variables = std::nullopt);
     
     /**
-     * Execute a GraphQL mutation
+     * Execute a GraphQL mutation. It is sent once: no retry, no redirect and no resend by libcurl,
+     * because after a lost reply the validator may already have executed it.
      * @param mutation The GraphQL mutation string
      * @param variables Optional mutation variables
      * @return Future containing the response
@@ -107,8 +108,23 @@ public:
         const std::string& mutation,
         const std::optional<nlohmann::json>& variables = std::nullopt);
     
+    /** The reply to dispatch(), and whether the validator may have received the request. */
+    struct Dispatch {
+        Response response;
+        bool sent = false;                                 ///< false: no byte of the request left this host
+    };
+
     /**
-     * Execute a raw GraphQL request
+     * Send a mutation once, like mutate(), with GraphQL request `extensions`, and report whether it
+     * can have reached the validator. An unusable reply is returned in response.error. Throws
+     * EncryptedTransportException only when the encrypted transport refused to send it.
+     */
+    [[nodiscard]] Dispatch dispatch(const std::string& mutation,
+                                    const nlohmann::json& variables,
+                                    const nlohmann::json& extensions);
+    
+    /**
+     * Execute a raw GraphQL request. A document with a mutation is sent once, like mutate().
      * @param request The request to execute
      * @return Future containing the response
      */
@@ -130,6 +146,9 @@ public:
      * @param encrypt True to wrap requests in CipherHash + decrypt responses.
      */
     void setEncryption(bool encrypt);
+
+    /** Whether requests are wrapped in the CipherHash envelope. */
+    [[nodiscard]] bool isEncrypted() const noexcept;
 
     /**
      * PQ-transport (Phase E): supply the decrypting wallet (the auth source wallet) + the
@@ -215,8 +234,10 @@ private:
     std::unique_ptr<Impl> pImpl_;
     
     // Internal methods
-    [[nodiscard]] Response executeInternal(const Request& request);
-    [[nodiscard]] Response executeWithRetry(const Request& request);
+    // Sends `body`, the JSON of `request`. With `once` libcurl issues at most one HTTP request and
+    // `sent` is set when it may have left this host, also when executeInternal then throws.
+    [[nodiscard]] Response executeInternal(const Request& request, const std::string& body, bool once, bool& sent);
+    [[nodiscard]] Response executeWithRetry(const Request& request, bool mutation);
     
     // CURL callback functions
     static size_t writeCallback(char* ptr, size_t size, size_t nmemb, void* userdata);
@@ -225,7 +246,7 @@ private:
     void initializeCurl();
     void cleanupCurl();
     // Builds and installs the request headers; the caller owns the returned list (curl_slist_free_all).
-    [[nodiscard]] curl_slist* setupRequestHeaders(CURL* curl, const Request& request);
+    [[nodiscard]] curl_slist* setupRequestHeaders(CURL* curl, bool once);
     [[nodiscard]] Response parseCurlResponse(CURL* curl, const std::string& responseBody,
                                             const std::unordered_map<std::string, std::string>& headers);
 };

@@ -259,6 +259,8 @@ int runClient() {
     const std::string addressV1 = Wallet::generateWalletAddress(Wallet::generateWalletKey(secret, "USER", position, 1));
     const std::string addressV2 = Wallet::generateWalletAddress(Wallet::generateWalletKey(secret, "USER", position, 2));
     const std::string unrelated(64, 'c');
+    const std::string nextPosition(64, 'e');   // the head after a login (the stub does not move it itself)
+    const std::string nextV2 = Wallet::generateWalletAddress(Wallet::generateWalletKey(secret, "USER", nextPosition, 2));
     const std::string bundle = Wallet::generateBundleHash(secret);
     const std::string notDerived = "KnishIO: wallet " + unrelated + " is not derived from this secret at position "
         + position + " under OTS version 1 or 2.";
@@ -360,6 +362,7 @@ int runClient() {
               "binding a v1 ledger wallet gives 1");
         check(knishio::KnishIOClientTestAccess::bind(*client, "USER", position, "") == 1,
               "a wallet without an address takes the client version");
+        stub.setContinuId(continuIdAt(bundle, nextPosition, nextV2));
         (void)client->createMeta("OtsV2", "detect", {{"k", "v"}}).get();
         const auto proposals = stub.requests("ProposeMolecule");
         check(proposals.size() == 2, "two molecules proposed", "got " + std::to_string(proposals.size()));
@@ -369,7 +372,7 @@ int runClient() {
                       && signerVersion(secret, proposals[0]) == 2,
                   "the login signs from the v2 ContinuID pointer");
             const json& meta = proposals[1]["variables"]["molecule"]["atoms"][0];
-            check(atomString(meta, "walletAddress") == addressV2 && signerVersion(secret, proposals[1]) == 2,
+            check(atomString(meta, "walletAddress") == nextV2 && signerVersion(secret, proposals[1]) == 2,
                   "the source wallet at a v2 ContinuID head is v2");
             check(successorVersion(secret, proposals[0]) == 2, "the login's new ContinuID head stays v2");
             check(successorVersion(secret, proposals[1]) == 2, "createMeta's new ContinuID head stays v2");
@@ -380,20 +383,26 @@ int runClient() {
 
     try {
         std::cout << "\nA client at OTS version 2 moves a v1 identity to v2\n";
+        // Positions of its own: the case above has signed at the others in this process.
+        const std::string head(64, 'f');
+        const std::string next(64, '7');
+        const std::string headV1 = Wallet::generateWalletAddress(Wallet::generateWalletKey(secret, "USER", head, 1));
+        const std::string nextV1 = Wallet::generateWalletAddress(Wallet::generateWalletKey(secret, "USER", next, 1));
         knishio_test::StubValidator stub;
-        stub.setContinuId(continuIdAt(bundle, position, addressV1));
+        stub.setContinuId(continuIdAt(bundle, head, headV1));
         auto client = clientAt(stub.uri(), 2);
         (void)client->requestAuthToken(secret).get();   // the ContinuID pointer is a v1 USER wallet
+        stub.setContinuId(continuIdAt(bundle, next, nextV1));
         (void)client->createMeta("OtsV2", "migrate", {{"k", "v"}}).get();
         const auto proposals = stub.requests("ProposeMolecule");
         check(proposals.size() == 2, "two molecules proposed", "got " + std::to_string(proposals.size()));
         if (proposals.size() == 2) {
             const json& login = proposals[0]["variables"]["molecule"]["atoms"][0];
-            check(atomString(login, "walletAddress") == addressV1 && signerVersion(secret, proposals[0]) == 1,
+            check(atomString(login, "walletAddress") == headV1 && signerVersion(secret, proposals[0]) == 1,
                   "the login signs from the v1 ContinuID pointer");
             check(successorVersion(secret, proposals[0]) == 2, "the login's new ContinuID head is v2");
             const json& meta = proposals[1]["variables"]["molecule"]["atoms"][0];
-            check(atomString(meta, "walletAddress") == addressV1 && signerVersion(secret, proposals[1]) == 1,
+            check(atomString(meta, "walletAddress") == nextV1 && signerVersion(secret, proposals[1]) == 1,
                   "createMeta signs from the v1 ContinuID head");
             check(successorVersion(secret, proposals[1]) == 2, "createMeta's new ContinuID head is v2");
         }
@@ -437,9 +446,9 @@ int runClient() {
     try {
         std::cout << "\nA ledger wallet neither version derives" << std::endl;
         knishio_test::StubValidator stub;
-        stub.setContinuId(continuIdAt(bundle, position, unrelated));
         auto client = clientAt(stub.uri(), 1);
-        (void)client->requestAuthToken(secret).get();   // the pointer falls back to an AUTH wallet
+        (void)client->requestAuthToken(secret).get();   // no ContinuID: fresh AUTH wallet
+        stub.setContinuId(continuIdAt(bundle, position, unrelated));
         try {
             (void)knishio::KnishIOClientTestAccess::bind(*client, "USER", position, unrelated);
             check(false, "binding it throws WalletException", "returned a version");
@@ -452,13 +461,11 @@ int runClient() {
         } catch (const knishio::WalletException& e) {
             check(endsWith(e.what(), notDerived), "createMeta refuses a ContinuID head it cannot derive", e.what());
         }
+        const auto relogin = client->requestAuthToken(secret).get();
+        check(!relogin->isAuthorized() && endsWith(relogin->getError().value_or(""), notDerived),
+              "a login refuses it too", relogin->getError().value_or("(no error)"));
         const auto proposals = stub.requests("ProposeMolecule");
-        check(proposals.size() == 1, "only the login was proposed", "got " + std::to_string(proposals.size()));
-        if (!proposals.empty()) {
-            const json& login = proposals[0]["variables"]["molecule"]["atoms"][0];
-            check(atomString(login, "token") == "AUTH" && signerVersion(secret, proposals[0]) == 1,
-                  "the login falls back to a v1 AUTH wallet");
-        }
+        check(proposals.size() == 1, "only the first login was proposed", "got " + std::to_string(proposals.size()));
     } catch (const std::exception& e) {
         check(false, "underivable ledger wallet", std::string("threw: ") + e.what());
     }

@@ -1,4 +1,5 @@
 #include "response/Response.h"
+#include "UnknownOutcome.h"
 
 namespace knishio {
 namespace response {
@@ -19,7 +20,31 @@ nlohmann::json parseProposePayload(const nlohmann::json& data) {
     }
     return nlohmann::json::object();
 }
+
+// Whether data.ProposeMolecule.status says the molecule was accepted.
+bool acceptedStatus(const nlohmann::json& data) noexcept {
+    const auto molecule = data.find("ProposeMolecule");
+    if (molecule == data.end()) {
+        return false;
+    }
+    const auto field = molecule->find("status");
+    if (field == molecule->end()) {
+        return false;
+    }
+    const auto* status = field->get_ptr<const std::string*>();
+    return status != nullptr && (*status == "accepted" || *status == "success");
+}
 } // anonymous namespace
+
+bool Response::isOutcomeUnknown() const noexcept {
+    const auto* carrier = dynamic_cast<const RecoveryCarrier*>(this);
+    return carrier != nullptr && carrier->outcomeUnknown();
+}
+
+const RecoveryHandle* Response::getRecoveryHandle() const noexcept {
+    const auto* carrier = dynamic_cast<const RecoveryCarrier*>(this);
+    return carrier != nullptr ? &carrier->handle() : nullptr;
+}
 
 // ResponseBalance implementation
 std::optional<ResponseBalance::Balance> ResponseBalance::getBalance() const {
@@ -118,14 +143,14 @@ void ResponseContinuId::parseData() {
 }
 
 // ResponseCreateToken implementation
+bool ResponseCreateToken::isSuccess() const noexcept {
+    return !error.has_value() && acceptedStatus(data);
+}
+
 bool ResponseCreateToken::isCreated() const {
     // createToken submits a ProposeMolecule (C-isotope token-creation), so the response is
     // ProposeMolecule-shaped — success == the molecule was accepted by the ledger.
-    if (data.contains("ProposeMolecule") && data["ProposeMolecule"].contains("status")) {
-        const std::string status = data["ProposeMolecule"]["status"];
-        return status == "accepted" || status == "success";
-    }
-    return false;
+    return isSuccess();
 }
 
 // The slug + amount are not in the ProposeMolecule response shape — createToken stores them
@@ -142,13 +167,12 @@ std::string ResponseCreateToken::getAmount() const {
 // Vestigial: transferToken/burnToken return ResponseProposeMolecule (nothing builds this class).
 // Kept correct-if-used by reading the real ProposeMolecule shape rather than a never-present
 // data.TransferTokens object.
+bool ResponseTransferTokens::isSuccess() const noexcept {
+    return !error.has_value() && acceptedStatus(data);
+}
+
 bool ResponseTransferTokens::isTransferred() const {
-    if (data.contains("ProposeMolecule") && data["ProposeMolecule"].contains("status")
-        && data["ProposeMolecule"]["status"].is_string()) {
-        const std::string status = data["ProposeMolecule"]["status"].get<std::string>();
-        return status == "accepted" || status == "success";
-    }
-    return false;
+    return isSuccess();
 }
 
 std::string ResponseTransferTokens::getTransactionHash() const {
@@ -185,13 +209,16 @@ std::string ResponseRequestAuthorization::getPublicKey() const {
 }
 
 bool ResponseRequestAuthorization::isAuthorized() const {
-    return !getAuthToken().empty();
+    return !error.has_value() && !getAuthToken().empty();
 }
 
 // ResponseProposeMolecule implementation
 // All getters guard is_string(): `reason` is JSON null on an accepted molecule, and a raw
 // null->std::string conversion throws (nlohmann type_error).
 std::string ResponseProposeMolecule::getMolecularHash() const {
+    if (const auto* handle = getRecoveryHandle()) {
+        return handle->molecularHash;
+    }
     if (data.contains("ProposeMolecule") && data["ProposeMolecule"].contains("molecularHash")
         && data["ProposeMolecule"]["molecularHash"].is_string()) {
         return data["ProposeMolecule"]["molecularHash"].get<std::string>();
@@ -200,15 +227,19 @@ std::string ResponseProposeMolecule::getMolecularHash() const {
 }
 
 std::string ResponseProposeMolecule::getStatus() const {
-    if (data.contains("ProposeMolecule") && data["ProposeMolecule"].contains("status")
+    if (!isOutcomeUnknown() && data.contains("ProposeMolecule") && data["ProposeMolecule"].contains("status")
         && data["ProposeMolecule"]["status"].is_string()) {
         return data["ProposeMolecule"]["status"].get<std::string>();
     }
     return "unknown";
 }
 
+bool ResponseProposeMolecule::isSuccess() const noexcept {
+    return !error.has_value() && acceptedStatus(data);
+}
+
 bool ResponseProposeMolecule::isAccepted() const {
-    return getStatus() == "accepted" || getStatus() == "success";
+    return isSuccess();
 }
 
 std::string ResponseProposeMolecule::getRejectionReason() const {

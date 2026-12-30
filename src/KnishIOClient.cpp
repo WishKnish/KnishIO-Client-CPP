@@ -2,16 +2,23 @@
 #include "Wallet.h"
 #include "Molecule.h"
 #include "AtomsNotFoundException.h"
+#include "crypto_bigint.h"
 #include "utility.h"
 #include "exception/KnishIOException.h"
 #include "http/GraphQLClient.h"
 #include "response/Response.h"
+#include "response/UnknownOutcome.h"
+#include <cctype>
+#include <cstdint>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
 #include <sodium.h>
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace knishio {
 
@@ -24,6 +31,327 @@ using KnishIO::Atom;
 // Keep in step with project(VERSION) in CMakeLists.txt — this is what
 // KnishIOClient::getVersion() returns to consumers.
 constexpr const char* SDK_VERSION = "2.5.0";
+
+namespace {
+
+const char* const CONTINUID_QUERY =
+    "query ContinuId($bundle: String, $token: String) {"
+    " ContinuId(bundle: $bundle, token: $token) {"
+    " position address tokenSlug bundleHash pubkey characters } }";
+
+const char* const PROPOSE_MOLECULE =
+    "mutation ProposeMolecule($molecule: MoleculeInput!) {"
+    " ProposeMolecule(molecule: $molecule) {"
+    " molecularHash status reason payload createdAt } }";
+
+const char* const RECOVER_MOLECULE =
+    "mutation($molecularHash:String!,$recoverySecret:String!){"
+    "RecoverMolecule(molecularHash:$molecularHash,recoverySecret:$recoverySecret){"
+    "molecularHash status reason}}";
+
+const char* const MOLECULE_STATUS =
+    "query($hash:String!){moleculeStatus(hash:$hash){molecularHash status reason}}";
+
+// What came of sending one signed molecule.
+enum class Verdict : std::uint8_t {
+    Accepted,
+    Rejected,
+    NotSent,   // signed, but no byte left this host
+    Refused,   // HTTP refusal before execution
+    Unknown    // possibly executed
+};
+
+struct Proposal {
+    Verdict verdict = Verdict::NotSent;
+    std::string error;    // set unless accepted
+    nlohmann::json data;  // the reply's `data` (or the whole reply without one), when readable
+    std::optional<RecoveryHandle> handle;
+};
+
+template <class R>
+std::unique_ptr<R> proposalResponse(const Proposal& proposal) {
+    std::unique_ptr<R> result;
+    if (proposal.handle.has_value()) {
+        result = std::make_unique<response::Recoverable<R>>(proposal.handle.value(), proposal.verdict == Verdict::Unknown);
+    } else {
+        result = std::make_unique<R>();
+    }
+    result->setData(proposal.data);
+    if (proposal.verdict != Verdict::Accepted) {
+        result->setError(proposal.error);
+    }
+    return result;
+}
+
+std::string stringField(const nlohmann::json& object, const char* key) {
+    const auto it = object.find(key);
+    return it != object.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+bool hasGraphQLErrors(const nlohmann::json& body) {
+    const auto errors = body.find("errors");
+    return errors != body.end() && !errors->is_null() && !(errors->is_array() && errors->empty());
+}
+
+// data.<field> of a GraphQL reply; nullptr when the reply is no object or lacks the field.
+const nlohmann::json* dataField(const nlohmann::json& body, const char* field) {
+    const auto data = body.find("data");
+    if (data == body.end()) {
+        return nullptr;
+    }
+    const auto it = data->find(field);
+    return it != data->end() ? &*it : nullptr;
+}
+
+std::string firstAtomField(const nlohmann::json& molecule, const char* key) {
+    const auto atoms = molecule.find("atoms");
+    return atoms != molecule.end() && atoms->is_array() && !atoms->empty()
+        ? stringField(atoms->front(), key) : std::string();
+}
+
+// A U-isotope (authorization) molecule: public, sent without a session.
+bool isLogin(const nlohmann::json& molecule) {
+    return firstAtomField(molecule, "isotope") == "U";
+}
+
+// Reads the verdict on the molecule `hash` from its reply. Whatever does not prove an acceptance,
+// a rejection or a refusal before execution is Unknown: the molecule may be on the ledger.
+Proposal classify(const http::GraphQLClient::Dispatch& dispatch, const std::string& hash) {
+    const http::GraphQLClient::Response& reply = dispatch.response;
+    Proposal result;
+    const std::string http = "Molecule proposal failed (HTTP " + std::to_string(reply.statusCode) + ")";
+    if (!dispatch.sent) {
+        result.error = "Molecule proposal was not sent: " + reply.error.value_or("unknown transport error");
+        return result;
+    }
+    switch (reply.statusCode) {
+        case 400: case 401: case 403: case 404: case 413: case 429:
+            result.verdict = Verdict::Refused;
+            result.error = http;
+            return result;
+        default:
+            break;
+    }
+
+    result.verdict = Verdict::Unknown;
+    if (!reply.isSuccess()) {
+        result.error = reply.statusCode == 0 ? reply.error.value_or("no reply") : http;
+        return result;
+    }
+    const nlohmann::json body = nlohmann::json::parse(reply.body, nullptr, false);
+    if (!body.is_object()) {
+        result.error = "the reply is not a GraphQL response";
+        return result;
+    }
+    const auto data = body.find("data");
+    result.data = data != body.end() && !data->is_null() ? *data : body;
+
+    const nlohmann::json* molecule = dataField(body, "ProposeMolecule");
+    if (molecule == nullptr || !molecule->is_object()) {
+        result.error = hasGraphQLErrors(body) ? "GraphQL errors and no result" : "the reply has no result";
+        return result;
+    }
+    if (stringField(*molecule, "molecularHash") != hash) {
+        result.error = "the reply is not about this molecule";
+        return result;
+    }
+    const std::string status = stringField(*molecule, "status");
+    const std::string reason = stringField(*molecule, "reason");
+    if (status == "accepted") {
+        result.verdict = Verdict::Accepted;
+    } else if (status == "rejected" && reason.rfind("Molecule with this hash already exists", 0) != 0) {
+        result.verdict = Verdict::Rejected;
+        result.error = "Molecule rejected: " + (reason.empty() ? std::string("no reason given") : reason);
+    } else {
+        // "already exists": a stored copy, whose own status the reply does not give.
+        result.error = status == "rejected" ? reason : "the reply has no final status";
+    }
+    return result;
+}
+
+// The verdict in a RecoverMolecule / moleculeStatus reply; nullopt when it gives none (null,
+// GraphQL errors such as an older validator's "Unknown field", or a failed request).
+std::optional<ResolvedOutcome> reportedOutcome(const http::GraphQLClient::Response& reply, const char* field,
+                                               const std::string& hash) {
+    if (!reply.isSuccess()) {
+        return std::nullopt;
+    }
+    const nlohmann::json body = nlohmann::json::parse(reply.body, nullptr, false);
+    const nlohmann::json* report = dataField(body, field);
+    if (report == nullptr || hasGraphQLErrors(body) || stringField(*report, "molecularHash") != hash) {
+        return std::nullopt;
+    }
+    const std::string status = stringField(*report, "status");
+    const std::string reason = stringField(*report, "reason");
+    if (status == "accepted") return ResolvedOutcome{MoleculeOutcome::Accepted, reason};
+    if (status == "rejected") return ResolvedOutcome{MoleculeOutcome::Rejected, reason};
+    if (status == "pending") return ResolvedOutcome{MoleculeOutcome::Pending, reason};
+    return std::nullopt;
+}
+
+// Whether a recovery secret may be sent to `uri` without the CipherHash envelope: https, or a
+// loopback host. Parsed by libcurl, so the host checked is the host it connects to.
+bool isProtectedEndpoint(const std::string& uri) {
+    const std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(curl_url(), curl_url_cleanup);
+    if (url == nullptr || curl_url_set(url.get(), CURLUPART_URL, uri.c_str(), 0) != CURLUE_OK) {
+        return false;
+    }
+    const auto part = [&url](CURLUPart which) {
+        char* text = nullptr;
+        std::string out;
+        if (curl_url_get(url.get(), which, &text, 0) == CURLUE_OK && text != nullptr) {
+            out = text;
+        }
+        curl_free(text);
+        return out;
+    };
+    if (part(CURLUPART_SCHEME) == "https") {
+        return true;
+    }
+    const std::string host = part(CURLUPART_HOST);
+    return host == "localhost" || host == "[::1]"
+        || (host.rfind("127.", 0) == 0 && host.find_first_not_of("0123456789.") == std::string::npos);
+}
+
+// A signed molecule, or one being signed. Its one-time position belongs to it for good.
+struct Attempt {
+    std::string molecularHash;
+    Verdict verdict = Verdict::NotSent;     // what is known about it
+    bool busy = false;                      // a call is signing or sending it right now
+    std::optional<RecoveryHandle> handle;   // absent while signing, and once nobody needs it
+};
+
+// The one-time signing positions used in this process, by all clients. Entries are never removed: a
+// validator that lags behind can report an old position again. Undecided molecules keep their
+// handle; for the others an entry is a position and a hash.
+class SigningRecord {
+public:
+    // One per process, and never destroyed: a client may still be used while the process exits.
+    static SigningRecord& instance() {
+        static auto& record = *new SigningRecord();
+        return record;
+    }
+
+    // Takes the position for a molecule about to be signed. When it is taken already nothing changes
+    // and the earlier attempt is returned. Taking it before signing makes this atomic.
+    [[nodiscard]] std::optional<Attempt> take(const std::string& bundle, const std::string& position, const std::string& hash) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto [it, taken] = attempts_.try_emplace(key(bundle, position), Attempt{hash, Verdict::NotSent, true, std::nullopt});
+        return taken ? std::nullopt : std::optional<Attempt>(it->second);
+    }
+
+    // Undoes take() when signing failed, so that no signature exists.
+    void giveBack(const std::string& bundle, const std::string& position) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        attempts_.erase(key(bundle, position));
+    }
+
+    void setHandle(const RecoveryHandle& handle) {
+        update(handle, [&](Attempt& attempt) { attempt.handle = handle; });
+    }
+
+    // Records a molecule signed elsewhere (a stored handle). Returns the attempt of another molecule
+    // that has the position already.
+    std::optional<Attempt> add(const RecoveryHandle& handle) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto [it, added] = attempts_.try_emplace(key(handle), Attempt{handle.molecularHash, Verdict::Unknown, false, handle});
+        return added || it->second.molecularHash == handle.molecularHash ? std::nullopt : std::optional<Attempt>(it->second);
+    }
+
+    void setBusy(const RecoveryHandle& handle, bool busy) {
+        update(handle, [&](Attempt& attempt) { attempt.busy = busy; });
+    }
+
+    // Records what an answer says about the molecule. Accepted is final. A repeat that was not
+    // executed says nothing about the attempts before it, so an unknown outcome stays unknown.
+    void settle(const RecoveryHandle& handle, Verdict verdict) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = attempts_.find(key(handle));
+        if (it == attempts_.end() || it->second.molecularHash != handle.molecularHash) {
+            return;
+        }
+        Attempt& attempt = it->second;
+        if (attempt.verdict == Verdict::Accepted || verdict == Verdict::NotSent
+            || (verdict == Verdict::Refused && attempt.verdict != Verdict::NotSent)) {
+            verdict = attempt.verdict;
+        }
+        attempt.verdict = verdict;
+        const bool freshLogin = isLogin(handle.molecule) && firstAtomField(handle.molecule, "token") == "AUTH";
+        if (verdict == Verdict::Accepted || (freshLogin && verdict != Verdict::Unknown)) {
+            attempt.handle.reset();   // done, or a sign-in at a random position that nothing waits for
+        } else if (verdict == Verdict::Rejected) {
+            // Only the identity's latest rejection can still stand in the way of its head.
+            std::string& latest = latestRejection_[stringField(handle.molecule, "bundle")];
+            const auto older = attempts_.find(latest);
+            if (older != attempts_.end() && older != it && older->second.verdict == Verdict::Rejected) {
+                older->second.handle.reset();
+            }
+            latest = it->first;
+        }
+    }
+
+    [[nodiscard]] std::optional<Attempt> at(const std::string& bundle, const std::string& position) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = attempts_.find(key(bundle, position));
+        return it != attempts_.end() ? std::optional<Attempt>(it->second) : std::nullopt;
+    }
+
+    // A sign-in of `bundle` at `uri` whose outcome is unknown, if there is one.
+    [[nodiscard]] std::optional<RecoveryHandle> unresolvedLogin(const std::string& bundle, const std::string& uri) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const std::string prefix = key(bundle, "");
+        for (auto it = attempts_.lower_bound(prefix); it != attempts_.end() && it->first.rfind(prefix, 0) == 0; ++it) {
+            const Attempt& attempt = it->second;
+            if (attempt.verdict == Verdict::Unknown && attempt.handle.has_value() && attempt.handle->uri == uri
+                && isLogin(attempt.handle->molecule)) {
+                return attempt.handle;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    // One entry per signing key. Wallet::generateWalletKey takes the position as a hexadecimal number,
+    // so case and leading zeros do not matter, and the hash of a position that is not hexadecimal.
+    static std::string key(const std::string& bundle, const std::string& position) {
+        const std::string hex = position.empty() || WalletCrypto::isValidHex(position) ? position : shake256Hex(position, 256);
+        std::string out = bundle + ":" + hex.substr(std::min(hex.find_first_not_of('0'), hex.size()));
+        std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return out;
+    }
+    static std::string key(const RecoveryHandle& handle) {
+        return key(stringField(handle.molecule, "bundle"), firstAtomField(handle.molecule, "position"));
+    }
+
+    template <class Change>
+    void update(const RecoveryHandle& handle, const Change& change) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = attempts_.find(key(handle));
+        if (it != attempts_.end() && it->second.molecularHash == handle.molecularHash) {
+            change(it->second);
+        }
+    }
+
+    std::mutex mutex_;
+    std::map<std::string, Attempt> attempts_;                       // by bundle and position
+    std::unordered_map<std::string, std::string> latestRejection_;   // bundle -> key of its attempt
+};
+
+// Marks an attempt as busy while a call works on it.
+class Busy {
+public:
+    explicit Busy(const RecoveryHandle& handle) : handle_(handle) { SigningRecord::instance().setBusy(handle_, true); }
+    ~Busy() { SigningRecord::instance().setBusy(handle_, false); }
+    Busy(const Busy&) = delete;
+    Busy& operator=(const Busy&) = delete;
+    Busy(Busy&&) = delete;
+    Busy& operator=(Busy&&) = delete;
+
+private:
+    const RecoveryHandle& handle_;
+};
+
+} // namespace
 
 // Forward declare implementation class
 class KnishIOClient::Impl {
@@ -39,15 +367,154 @@ public:
         : config(cfg) {
         // Initialize HTTP client with first URI
         if (!config.uris.empty()) {
-            httpClient = std::make_unique<http::GraphQLClient>(
-                config.uris[0],
-                config.timeout.count(),
-                config.maxRetries
-            );
-            if (config.insecureTls) {
-                httpClient->setVerifySSL(false);
-            }
+            httpClient = newTransport();
             httpClient->setValidatorKeyFingerprint(config.validatorKeyFingerprint);
+        }
+    }
+
+    // A transport to the client's validator with no session: no token, no encryption.
+    [[nodiscard]] std::unique_ptr<http::GraphQLClient> newTransport() const {
+        auto transport = std::make_unique<http::GraphQLClient>(
+            config.uris[0], config.timeout.count(), config.maxRetries);
+        if (config.insecureTls) {
+            transport->setVerifySSL(false);
+        }
+        return transport;
+    }
+
+    // Signs `mol` and sends it once, unless another molecule has already been signed at its position
+    // in this process, whatever became of that one: a second signature there would break the one-time
+    // key, so nothing is signed and the earlier molecule is reported instead. The same molecule may go
+    // again; it is sent exactly as before. `check` runs between signing and sending and may throw.
+    template <class Check>
+    [[nodiscard]] Proposal propose(Molecule& mol, const Check& check) {
+        if (!secret.has_value() || !bundle.has_value()) {
+            throw KnishIOException("No secret available for signing molecule");
+        }
+        if (mol.atoms.empty()) {
+            throw AtomsNotFoundException();
+        }
+        SigningRecord& record = SigningRecord::instance();
+
+        // Everything that can fail is done before signing, so that a signed molecule always has a
+        // handle to send it with. Without the validation-context wallets, which the validator's
+        // MoleculeInput rejects.
+        RecoveryHandle handle;
+        handle.molecularHash = Atom::hashAtomsBase17(mol.atoms);
+        handle.recoverySecret = generateSecret(64);
+        handle.uri = httpClient->getUri();
+        handle.cellSlug = mol.cellSlug;
+        handle.molecule = nlohmann::json::parse(mol.toJson());
+        handle.molecule.erase("sourceWallet");
+        handle.molecule.erase("remainderWallet");
+        handle.molecule["molecularHash"] = handle.molecularHash;
+        handle.molecule["bundle"] = bundle.value();
+
+        const std::string position = mol.atoms.front().position;
+        if (const auto earlier = record.take(bundle.value(), position, handle.molecularHash)) {
+            const auto& sentBefore = earlier->handle;
+            if (sentBefore.has_value() && !earlier->busy && earlier->molecularHash == handle.molecularHash
+                && sentBefore->uri == handle.uri) {
+                return send(sentBefore.value());
+            }
+            return blockedBy(earlier.value());
+        }
+        try {
+            mol.sign(secret.value());
+        } catch (...) {
+            record.giveBack(bundle.value(), position);
+            throw;
+        }
+        for (size_t i = 0; i < mol.atoms.size(); ++i) {
+            handle.molecule["atoms"][i]["otsFragment"] = mol.atoms[i].otsFragment;
+        }
+        record.setHandle(handle);
+        const Busy busy(handle);
+
+        // A failure from here on leaves the position taken. The exception keeps its type and carries
+        // the handle (recoveryHandleOf).
+        try {
+            check();
+            return send(handle);
+        } catch (const SignatureMalformedException& e) {
+            throw response::Unsent<SignatureMalformedException>(e, handle);
+        } catch (const SignatureMismatchException& e) {
+            throw response::Unsent<SignatureMismatchException>(e, handle);
+        } catch (const MoleculeException& e) {
+            throw response::Unsent<MoleculeException>(e, handle);
+        } catch (const KnishIOException& e) {
+            throw response::Unsent<KnishIOException>(e, handle);
+        } catch (const http::EncryptedTransportException& e) {
+            throw response::Unsent<http::EncryptedTransportException>(e, handle);
+        }
+    }
+
+    [[nodiscard]] static Proposal blockedBy(const Attempt& earlier) {
+        Proposal blocked;
+        blocked.verdict = Verdict::Unknown;
+        blocked.handle = earlier.handle;
+        const std::string spent = "Nothing was signed: molecule " + earlier.molecularHash
+            + " has already used this one-time signing position";
+        if (earlier.busy) {
+            blocked.error = spent + "; another call is sending it, wait for the result of that call";
+        } else {
+            switch (earlier.verdict) {
+                case Verdict::Accepted:
+                    blocked.error = spent + " and was accepted; the validator still reports the position before it, try again later";
+                    break;
+                case Verdict::Rejected:
+                    blocked.error = spent + " and was rejected. If the reason was temporary (the validator was catching up or"
+                        " out of storage, the cell was inactive), send that molecule again with resubmit(); otherwise this"
+                        " process cannot use the position again";
+                    break;
+                case Verdict::Refused:
+                    blocked.error = spent + " and the validator refused to execute it; send that molecule again with resubmit()";
+                    break;
+                case Verdict::NotSent:
+                    blocked.error = spent + ": it was signed but not sent; send it with resubmit()";
+                    break;
+                case Verdict::Unknown:
+                    blocked.error = spent + " and its outcome is unknown; resolve it first";
+                    break;
+            }
+        }
+        if (!blocked.handle.has_value()) {
+            blocked.verdict = Verdict::NotSent;   // nothing for the caller to resolve
+        }
+        return blocked;
+    }
+
+    void dropSession() {
+        if (authToken.has_value()) {
+            sodium_memzero(authToken->data(), authToken->size());
+            authToken.reset();
+        }
+        httpClient->clearAuthToken();
+    }
+
+    // Sends the signed molecule of `handle`, which has its position in the record, once.
+    [[nodiscard]] Proposal send(const RecoveryHandle& handle) {
+        const Busy busy(handle);
+        Proposal result = classify(httpClient->dispatch(PROPOSE_MOLECULE, {{"molecule", handle.molecule}},
+                                                        {{"knishioRecovery", handle.digest()}}),
+                                   handle.molecularHash);
+        if (result.verdict != Verdict::Accepted) {
+            result.handle = handle;
+        }
+        if (result.verdict == Verdict::Unknown) {
+            result.error = "The outcome of molecule " + handle.molecularHash + " is unknown: " + result.error;
+        }
+        SigningRecord::instance().settle(handle, result.verdict);
+        return result;
+    }
+
+    void requireUsable(const RecoveryHandle& handle) const {
+        if (handle.molecularHash.empty() || handle.recoverySecret.empty()
+            || stringField(handle.molecule, "molecularHash") != handle.molecularHash) {
+            throw ValidationException("The recovery handle is incomplete");
+        }
+        if (handle.uri != httpClient->getUri()) {
+            throw ValidationException("The recovery handle belongs to the validator " + handle.uri);
         }
     }
 
@@ -286,10 +753,6 @@ std::future<std::unique_ptr<response::ResponseContinuId>>
 KnishIOClient::queryContinuId(const std::string& bundle) {
     return std::async(std::launch::async, [this, bundle]() -> std::unique_ptr<response::ResponseContinuId> {
         // ContinuId queries don't require authentication (PUBLIC on the validator).
-        static const std::string CONTINUID_QUERY =
-            "query ContinuId($bundle: String, $token: String) {"
-            " ContinuId(bundle: $bundle, token: $token) {"
-            " position address tokenSlug bundleHash pubkey characters } }";
         nlohmann::json variables;
         variables["bundle"] = bundle;
         variables["token"] = "USER";
@@ -354,20 +817,17 @@ std::unique_ptr<Molecule> KnishIOClient::createMolecule(
 }
 
 // Sign + submit a molecule via ProposeMolecule (sync; reused by proposeMolecule + the token ops).
-// Serializes + strips the validation-context wallets the validator's MoleculeInput rejects.
-// With checkBeforeSend the signed molecule must pass Molecule::check or nothing is sent: a missing
-// ContinuID atom throws AtomsNotFoundException, any other failure KnishIOException.
+// With checkBeforeSend the molecule must pass Molecule::check or nothing is sent, and what needs no
+// signature is checked before signing: a missing ContinuID atom throws AtomsNotFoundException, any
+// other failure KnishIOException.
 std::unique_ptr<response::ResponseProposeMolecule>
 KnishIOClient::submitMolecule(KnishIO::Molecule& mol, bool checkBeforeSend) {
-    if (!hasSecret()) {
-        throw KnishIOException("No secret available for signing molecule");
-    }
-
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) — guarded by hasSecret() above
-    mol.sign(pImpl_->secret.value());
-    if (checkBeforeSend) {
+    const auto run = [&](void (*check)(const Molecule&)) {
+        if (!checkBeforeSend) {
+            return;
+        }
         try {
-            Molecule::check(mol);
+            check(mol);
         } catch (const AtomsNotFoundException&) {
             throw;
         } catch (const MoleculeException&) {
@@ -375,72 +835,177 @@ KnishIOClient::submitMolecule(KnishIO::Molecule& mol, bool checkBeforeSend) {
         } catch (const std::runtime_error& e) {
             throw KnishIOException(e.what());
         }
+    };
+    run(Molecule::checkUnsigned);
+    const Proposal proposal = pImpl_->propose(mol, [&] {
+        run(Molecule::check);
+        log("INFO", "Proposing molecule with hash: " + mol.molecularHash);
+    });
+    if (proposal.verdict == Verdict::Unknown) {
+        log("WARN", proposal.error);
     }
+    return proposalResponse<response::ResponseProposeMolecule>(proposal);
+}
 
-    nlohmann::json moleculeJson = nlohmann::json::parse(mol.toJson());
-    moleculeJson.erase("sourceWallet");
-    moleculeJson.erase("remainderWallet");
+std::future<ResolvedOutcome> KnishIOClient::resolveOutcome(const RecoveryHandle& handle) {
+    return std::async(std::launch::async, [this, handle]() -> ResolvedOutcome {
+        pImpl_->requireUsable(handle);
+        const std::string& hash = handle.molecularHash;
 
-    static const std::string PROPOSE_MOLECULE =
-        "mutation ProposeMolecule($molecule: MoleculeInput!) {"
-        " ProposeMolecule(molecule: $molecule) {"
-        " molecularHash status reason payload createdAt } }";
-    nlohmann::json variables;
-    variables["molecule"] = moleculeJson;
+        const auto recover = [&](http::GraphQLClient& transport) -> std::optional<ResolvedOutcome> {
+            try {
+                return reportedOutcome(
+                    transport.mutate(RECOVER_MOLECULE, nlohmann::json{{"molecularHash", hash},
+                                                                      {"recoverySecret", handle.recoverySecret}}).get(),
+                    "RecoverMolecule", hash);
+            } catch (const std::exception&) {
+                return std::nullopt;   // the encrypted transport failed closed
+            }
+        };
+        const bool encrypted = pImpl_->httpClient->isEncrypted();
+        const bool protectedEndpoint = isProtectedEndpoint(handle.uri);
+        std::optional<ResolvedOutcome> result;
+        if (encrypted || protectedEndpoint) {
+            result = recover(*pImpl_->httpClient);
+        }
+        // An encrypted session that has expired cannot carry the request; the recovery does not need it.
+        if (!result.has_value() && encrypted && protectedEndpoint) {
+            result = recover(*pImpl_->newTransport());
+        }
+        if (!result.has_value() && isAuthenticated()) {
+            try {
+                result = reportedOutcome(
+                    pImpl_->httpClient->query(MOLECULE_STATUS, nlohmann::json{{"hash", hash}}).get(),
+                    "moleculeStatus", hash);
+            } catch (const std::exception&) {
+                result = std::nullopt;   // as above
+            }
+        }
+        if (!result.has_value()) {
+            result = ResolvedOutcome{MoleculeOutcome::Unknown, encrypted || protectedEndpoint
+                ? "The validator reported no outcome for this molecule"
+                : "The recovery secret is not sent over plain HTTP to a remote host"};
+        }
 
-    log("INFO", "Proposing molecule with hash: " + mol.molecularHash);
+        SigningRecord& record = SigningRecord::instance();
+        record.add(handle);
+        switch (result->outcome) {
+            case MoleculeOutcome::Accepted: record.settle(handle, Verdict::Accepted); break;
+            case MoleculeOutcome::Rejected: record.settle(handle, Verdict::Rejected); break;
+            case MoleculeOutcome::Pending: record.settle(handle, Verdict::Unknown); break;
+            case MoleculeOutcome::Unknown: break;   // nothing new
+        }
+        return result.value();
+    });
+}
 
-    auto httpResp = pImpl_->httpClient->mutate(PROPOSE_MOLECULE, variables).get();
+std::future<std::unique_ptr<response::ResponseProposeMolecule>>
+KnishIOClient::resubmit(const RecoveryHandle& handle) {
+    return std::async(std::launch::async, [this, handle]() -> std::unique_ptr<response::ResponseProposeMolecule> {
+        pImpl_->requireUsable(handle);
+        if (const auto other = SigningRecord::instance().add(handle)) {   // two signatures for one key: send only one
+            return proposalResponse<response::ResponseProposeMolecule>(Impl::blockedBy(other.value()));
+        }
+        const auto send = [&] {
+            log("INFO", "Resubmitting molecule with hash: " + handle.molecularHash);
+            return proposalResponse<response::ResponseProposeMolecule>(pImpl_->send(handle));
+        };
+        if (isLogin(handle.molecule) || hasLiveSession()) {
+            return send();
+        }
 
-    auto result = std::make_unique<response::ResponseProposeMolecule>();
-    if (!httpResp.isSuccess()) {
-        result->setError("Molecule proposal failed (HTTP " + std::to_string(httpResp.statusCode) + ")");
-        return result;
+        // Without a session, sign in for this one request. Never from the ContinuID pointer: the lost
+        // molecule has already published a signature made with that one-time key.
+        if (!hasSecret()) {
+            throw KnishIOException("Resubmitting without a session needs the secret; call setSecret first");
+        }
+        if (stringField(handle.molecule, "bundle") != getBundle()) {
+            throw ValidationException("The recovery handle belongs to another secret");
+        }
+        if (const auto login = SigningRecord::instance().unresolvedLogin(getBundle(), handle.uri)) {
+            Proposal blocked;
+            blocked.verdict = Verdict::Unknown;
+            blocked.error = "Nothing was signed: the outcome of an earlier sign-in, molecule " + login->molecularHash
+                + ", is unknown; resolve it first";
+            blocked.handle = login;
+            return proposalResponse<response::ResponseProposeMolecule>(blocked);
+        }
+        const bool encrypt = pImpl_->httpClient->isEncrypted() || pImpl_->config.encrypt;
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) — guarded by hasSecret()
+        const Wallet auth(pImpl_->secret.value(), "AUTH", "", 64, pImpl_->config.mlKemParameterSet, pImpl_->config.otsVersion);
+        const auto signIn = authorizeFrom(auth, handle.cellSlug, encrypt);
+        if (!signIn->isAuthorized()) {
+            Proposal failed;
+            failed.verdict = signIn->isOutcomeUnknown() ? Verdict::Unknown : Verdict::Refused;
+            // With an unknown sign-in, that sign-in has to be resolved first.
+            failed.handle = signIn->isOutcomeUnknown() ? *signIn->getRecoveryHandle() : handle;
+            failed.error = "The molecule was not sent, because the sign-in for it failed: "
+                + signIn->getError().value_or("no token");
+            return proposalResponse<response::ResponseProposeMolecule>(failed);
+        }
+        // The session is unproven (not signed from the pointer), so it serves this request only.
+        const std::unique_ptr<Impl, void (*)(Impl*)> session(pImpl_.get(), [](Impl* impl) { impl->dropSession(); });
+        return send();
+    });
+}
+
+// Whether the validator still accepts this client's token. Asked with a read, so that a molecule is
+// not sent into an expired session.
+bool KnishIOClient::hasLiveSession() {
+    if (!isAuthenticated()) {
+        return false;
     }
-    nlohmann::json body = nlohmann::json::parse(httpResp.body);
-    result->setData(body.contains("data") && !body["data"].is_null() ? body["data"] : body);
-    return result;
+    try {
+        return pImpl_->httpClient->query(MOLECULE_STATUS, nlohmann::json{{"hash", ""}}).get().statusCode != 401;
+    } catch (const http::EncryptedTransportException&) {
+        return false;   // the encrypted session cannot be used
+    }
 }
 
 // The USER wallet at a bundle's live on-ledger ContinuID head (the chain head a non-U molecule must
 // sign at), keyed at the OTS version its ledger address was derived at. Queries the PUBLIC
-// ContinuId(bundle, "USER"); a genesis bundle (no ContinuID yet) gets a fresh USER wallet at a
-// random position and the client's OTS version.
+// ContinuId(bundle, "USER"). Only an explicit null means the bundle has no head yet: any other
+// reply that is not a usable head throws, so a failed read is never signed around.
+std::optional<KnishIO::Wallet> KnishIOClient::continuIdHeadWallet(const std::string& bundle, int mlKemParameterSet) {
+    const auto reply = pImpl_->httpClient->query(CONTINUID_QUERY, nlohmann::json{{"bundle", bundle}, {"token", "USER"}}).get();
+    if (!reply.isSuccess()) {
+        throw ContinuIdException("query failed (" + (reply.statusCode == 0
+            ? reply.error.value_or("no reply") : "HTTP " + std::to_string(reply.statusCode)) + ")");
+    }
+    const nlohmann::json body = nlohmann::json::parse(reply.body, nullptr, false);
+    if (!body.is_object()) {
+        throw ContinuIdException("the reply is not a GraphQL response");
+    }
+    if (hasGraphQLErrors(body)) {
+        throw ContinuIdException("query error: " + body["errors"].dump());
+    }
+    const nlohmann::json* head = dataField(body, "ContinuId");
+    if (head == nullptr) {
+        throw ContinuIdException("the reply has no ContinuId field");
+    }
+    if (head->is_null()) {
+        return std::nullopt;
+    }
+    const std::string position = stringField(*head, "position");
+    const std::string address = stringField(*head, "address");
+    const bool validPosition = position.size() == 64
+        && std::all_of(position.begin(), position.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
+    if (!validPosition || address.empty() || stringField(*head, "tokenSlug") != "USER"
+        || stringField(*head, "bundleHash") != bundle) {
+        throw ContinuIdException("the reply is not a USER wallet of this bundle with a position and an address");
+    }
+    const int otsVersion = bindOwnWalletOtsVersion("USER", position, address);   // throws when not this secret's
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) — bindOwnWalletOtsVersion requires the secret
+    return Wallet(pImpl_->secret.value(), "USER", position, 64, mlKemParameterSet, otsVersion);
+}
+
 KnishIO::Wallet KnishIOClient::continuIdSourceWallet(const std::string& bundle, int mlKemParameterSet) {
-    static const std::string CONTINUID_QUERY =
-        "query ContinuId($bundle: String, $token: String) {"
-        " ContinuId(bundle: $bundle, token: $token) {"
-        " position address tokenSlug bundleHash pubkey characters } }";
-    nlohmann::json variables;
-    variables["bundle"] = bundle;
-    variables["token"] = "USER";
-    std::string position;
-    std::string address;
-    try {
-        auto httpResp = pImpl_->httpClient->query(CONTINUID_QUERY, variables).get();
-        if (httpResp.isSuccess()) {
-            nlohmann::json body = nlohmann::json::parse(httpResp.body);
-            if (body.contains("data") && body["data"].contains("ContinuId")
-                && body["data"]["ContinuId"].is_object()) {
-                const auto& cid = body["data"]["ContinuId"];
-                if (cid.contains("position") && cid["position"].is_string()
-                    && cid["position"].get<std::string>().size() == 64) {
-                    position = cid["position"].get<std::string>();
-                    if (cid.contains("address") && cid["address"].is_string()) {
-                        address = cid["address"].get<std::string>();
-                    }
-                }
-            }
-        }
-    } catch (const std::exception&) {
-        // fall through to genesis (empty position)
+    auto head = continuIdHeadWallet(bundle, mlKemParameterSet);
+    if (head.has_value()) {
+        return std::move(head).value();
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access) — callers run ensureAuthenticated() after setSecret
-    const std::string sec = pImpl_->secret.value();
-    if (position.empty()) {
-        return Wallet(sec, "USER", "", 64, mlKemParameterSet, pImpl_->config.otsVersion);
-    }
-    return Wallet(sec, "USER", position, 64, mlKemParameterSet, bindOwnWalletOtsVersion("USER", position, address));
+    return Wallet(pImpl_->secret.value(), "USER", "", 64, mlKemParameterSet, pImpl_->config.otsVersion);
 }
 
 int KnishIOClient::successorOtsVersion(int sourceOtsVersion) const {
@@ -621,8 +1186,16 @@ KnishIOClient::createToken(const std::string& token,
 
         auto proposeResp = submitMolecule(mol);
 
-        auto result = std::make_unique<response::ResponseCreateToken>();
+        std::unique_ptr<response::ResponseCreateToken> result;
+        if (const auto* handle = proposeResp->getRecoveryHandle()) {
+            result = std::make_unique<response::Recoverable<response::ResponseCreateToken>>(*handle, proposeResp->isOutcomeUnknown());
+        } else {
+            result = std::make_unique<response::ResponseCreateToken>();
+        }
         result->setData(proposeResp->getData());
+        if (const auto error = proposeResp->getError()) {
+            result->setError(error.value());
+        }
         // The ProposeMolecule response carries neither slug nor amount — store them from the args
         // (supply == unit count for stackable, else the requested amount) so the getters are correct.
         result->setTokenSlug(token);
@@ -972,6 +1545,12 @@ KnishIOClient::withdrawBufferToken(const std::string& token, double amount, cons
             throw KnishIOException("Insufficient buffer balance for token " + token);
         }
 
+        // A wallet this secret does not derive would be signed for in vain.
+        if (given != nullptr && Wallet::detectOtsVersion(sec, source->token, source->position, source->address,
+                                                         source->ots_version) != source->ots_version) {
+            throw WalletException("KnishIO: the buffer wallet " + source->address + " is not derived from this secret");
+        }
+
         // RECIPIENT: the caller's OWN bundle (JS: recipients = { getBundle(): amount }), addressless; a
         // fresh batch id only when S has one.
         Wallet recipient = Wallet::createShadow(senderBundle, token,
@@ -1074,6 +1653,56 @@ KnishIOClient::fuseToken(const std::string& bundleHash, const std::string& token
 }
 
 // Authentication
+
+// The USER remainder takes a random position (Wallet default) and becomes the new ContinuID head; the
+// I atom carries previousPosition = source.position. U-isotope ProposeMolecule is PUBLIC (no prior
+// token); the validator extracts the pubkey from the U-atom + issues a bundle-scoped JWT, which is
+// bound here (with `source` as the transport's decrypting wallet) on acceptance.
+std::unique_ptr<response::ResponseRequestAuthorization>
+KnishIOClient::authorizeFrom(const Wallet& source, const std::string& cell, bool encrypt) {
+    if (!hasSecret()) {
+        throw KnishIOException("No secret available for authentication");
+    }
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) — guarded by hasSecret()
+    Wallet remainder(pImpl_->secret.value(), "USER", "", 64, pImpl_->config.mlKemParameterSet,
+                     successorOtsVersion(source.ots_version));
+    Molecule mol(cell);
+    mol.sourceWallet = std::make_shared<Wallet>(source);
+    mol.remainderWallet = std::make_shared<Wallet>(remainder);
+    mol.initAuthorization(source, encrypt);
+
+    const Proposal proposal = pImpl_->propose(mol, [&] {
+        log("INFO", "Requesting authorization token (molecular hash: " + mol.molecularHash + ")");
+    });
+    // The issued JWT also passes through buffers that are not wiped, by design: the transport's reply
+    // body, nlohmann's parse buffers, and the copy in the response returned to the caller. Only the
+    // client's and the transport's stored copies are wiped (~Impl, setAuthToken). Wiping the rest
+    // would need a zeroing allocator across the JSON types.
+    auto result = proposalResponse<response::ResponseRequestAuthorization>(proposal);
+    if (proposal.verdict != Verdict::Accepted) {
+        log("WARN", proposal.error);
+        return result;
+    }
+
+    // PQ-transport Phase E: plumb the validator's advertised ML-KEM pubkey (payload "key") + the auth
+    // source wallet (its walletPubkey is what the validator encrypts CipherHash responses to) into the
+    // transport, then set the session encryption flag to match the requested mode. This runs before
+    // the token is bound: with a pinned fingerprint, a mismatched or absent key throws here and the
+    // refused sign-in leaves neither its key nor its token behind.
+    pImpl_->httpClient->setCipherContext(std::make_shared<Wallet>(source), result->getPublicKey());
+    std::string jwt = result->getAuthToken();
+    if (jwt.empty()) {
+        result->setError("The authorization was accepted without a token");
+        return result;
+    }
+    pImpl_->dropSession();
+    pImpl_->authToken = jwt;
+    pImpl_->httpClient->setAuthToken(jwt);
+    sodium_memzero(jwt.data(), jwt.size());
+    pImpl_->httpClient->setEncryption(encrypt);
+    return result;
+}
+
 std::future<std::unique_ptr<response::ResponseRequestAuthorization>>
 KnishIOClient::requestAuthToken(const std::optional<std::string>& secret,
                                const std::optional<std::string>& cellSlug,
@@ -1089,94 +1718,10 @@ KnishIOClient::requestAuthToken(const std::optional<std::string>& secret,
         const int mlKem = pImpl_->config.mlKemParameterSet;
         const std::string cell = cellSlug.value_or(pImpl_->config.cellSlug.value_or(std::string{}));
 
-        // Sign + propose one U-isotope authorization molecule from `source`. The USER remainder
-        // takes a random position (Wallet default) and becomes the new ContinuID head; the I atom
-        // carries previousPosition = source.position. U-isotope ProposeMolecule is PUBLIC (no prior
-        // token); the validator extracts the pubkey from the U-atom + issues a bundle-scoped JWT,
-        // which is bound here (with `source` as the transport's decrypting wallet) on acceptance.
-        auto proposeAuthorization = [&](const Wallet& source) -> std::unique_ptr<response::ResponseRequestAuthorization> {
-            Wallet remainder(sec, "USER", "", 64, mlKem, successorOtsVersion(source.ots_version));
-            Molecule mol(cell);
-            mol.sourceWallet = std::make_shared<Wallet>(source);
-            mol.remainderWallet = std::make_shared<Wallet>(remainder);
-            mol.initAuthorization(source, encrypt);
-            mol.sign(sec);
-
-            // Serialize + strip the validation-context wallets (the validator's MoleculeInput rejects
-            // unknown sourceWallet/remainderWallet fields — toJson emits them when set).
-            nlohmann::json moleculeJson = nlohmann::json::parse(mol.toJson());
-            moleculeJson.erase("sourceWallet");
-            moleculeJson.erase("remainderWallet");
-
-            static const std::string PROPOSE_MOLECULE =
-                "mutation ProposeMolecule($molecule: MoleculeInput!) {"
-                " ProposeMolecule(molecule: $molecule) {"
-                " molecularHash status reason payload createdAt } }";
-            nlohmann::json variables;
-            variables["molecule"] = moleculeJson;
-
-            log("INFO", "Requesting authorization token (molecular hash: " + mol.molecularHash + ")");
-
-            auto httpResp = pImpl_->httpClient->mutate(PROPOSE_MOLECULE, variables).get();
-
-            auto result = std::make_unique<response::ResponseRequestAuthorization>();
-            if (!httpResp.isSuccess()) {
-                result->setError("Authorization request failed (HTTP " + std::to_string(httpResp.statusCode) + ")");
-                return result;
-            }
-
-            // The issued JWT also passes through buffers that are not wiped, by design: the
-            // transport's reply body, nlohmann's parse buffers, and the copy in `result` returned to
-            // the caller. Only the client's and the transport's stored copies are wiped (~Impl,
-            // setAuthToken). Wiping the rest would need a zeroing allocator across the JSON types.
-            nlohmann::json body = nlohmann::json::parse(httpResp.body);
-            result->setData(body.contains("data") && !body["data"].is_null() ? body["data"] : body);
-
-            // Extract the JWT from data.ProposeMolecule.payload (a stringified JSON) -> token, and set
-            // it on the client + the http transport (so subsequent ops carry the X-Auth-Token header).
-            if (body.contains("data") && body["data"].contains("ProposeMolecule")) {
-                const auto& pm = body["data"]["ProposeMolecule"];
-                if (pm.contains("payload") && pm["payload"].is_string()) {
-                    try {
-                        nlohmann::json payload = nlohmann::json::parse(pm["payload"].get<std::string>());
-                        // PQ-transport Phase E: plumb the validator's advertised ML-KEM pubkey (payload
-                        // "key") + the auth source wallet (its walletPubkey is what the validator
-                        // encrypts CipherHash responses to) into the transport, then set the session
-                        // encryption flag to match the requested mode. This runs before the token is
-                        // bound: with a pinned fingerprint, a mismatched or absent key throws here and
-                        // the refused sign-in leaves neither its key nor its token behind.
-                        if (payload.contains("key") && payload["key"].is_string()) {
-                            pImpl_->httpClient->setCipherContext(
-                                std::make_shared<Wallet>(source), payload["key"].get<std::string>());
-                        } else if (pImpl_->config.validatorKeyFingerprint.has_value()) {
-                            pImpl_->httpClient->setCipherContext(std::make_shared<Wallet>(source), "");
-                        }
-                        if (payload.contains("token") && payload["token"].is_string()) {
-                            std::string jwt = payload["token"].get<std::string>();
-                            if (pImpl_->authToken) {
-                                sodium_memzero(pImpl_->authToken->data(), pImpl_->authToken->size());
-                            }
-                            pImpl_->authToken = jwt;
-                            pImpl_->httpClient->setAuthToken(jwt);
-                            sodium_memzero(jwt.data(), jwt.size());
-                        }
-                        pImpl_->httpClient->setEncryption(encrypt);
-                    } catch (const http::EncryptedTransportException&) {
-                        // A key refused against the pinned fingerprint must reach the caller, not
-                        // read as an unparseable payload.
-                        throw;
-                    } catch (const std::exception&) {
-                        // payload not parseable (e.g. a rejected molecule) -> leave authToken unset
-                    }
-                }
-            }
-            return result;
-        };
-
-        // Genesis / no usable pointer: sign from a fresh AUTH wallet at a random position. The
+        // Genesis, or the one fallback: sign from a fresh AUTH wallet at a random position. The
         // validator issues an unproven token for a bundle that already has a ContinuID pointer.
         auto authorizeFromFreshAuthWallet = [&](const std::string& why) {
-            auto result = proposeAuthorization(Wallet(sec, "AUTH", "", 64, mlKem, pImpl_->config.otsVersion));
+            auto result = authorizeFrom(Wallet(sec, "AUTH", "", 64, mlKem, pImpl_->config.otsVersion), cell, encrypt);
             if (result->isAuthorized()) {
                 log("INFO", "Authorization token issued from a fresh AUTH wallet (" + why + ")");
             }
@@ -1189,53 +1734,39 @@ KnishIOClient::requestAuthToken(const std::optional<std::string>& secret,
         // auth_bundle_proven). The token filter matters: without it the validator falls back to the
         // newest wallet of ANY token when the bundle has no ContinuID meta. ContinuId is PUBLIC and
         // bypasses the encrypted transport, so this works on a fresh, unauthenticated client.
-        const std::string bundle = getBundle();
-        auto continuId = queryContinuId(bundle).get();
-        const nlohmann::json continuIdData = continuId->getData();
-        if (continuId->getError().has_value()
-            || (continuIdData.is_object() && continuIdData.contains("errors"))) {
-            // A failed pointer query is returned as the authorization error, not guessed around.
+        std::optional<Wallet> pointer;
+        try {
+            pointer = continuIdHeadWallet(getBundle(), mlKem);
+        } catch (const KnishIOException& e) {
+            // A pointer that cannot be read is returned as the authorization error, not guessed around.
             auto failed = std::make_unique<response::ResponseRequestAuthorization>();
-            failed->setError(continuId->getError().has_value()
-                ? continuId->getError().value()
-                : "ContinuId query error: " + continuIdData["errors"].dump());
+            failed->setError(e.what());
             return failed;
         }
-        const auto pointer = continuId->getContinuId();
-        const bool pointerIsUser = continuIdData.is_object() && continuIdData.contains("ContinuId")
-            && continuIdData["ContinuId"].is_object() && continuIdData["ContinuId"].contains("tokenSlug")
-            && continuIdData["ContinuId"]["tokenSlug"].is_string()
-            && continuIdData["ContinuId"]["tokenSlug"].get<std::string>() == "USER";
-        if (!pointer.has_value() || pointer->position.empty() || !pointerIsUser) {
+        if (!pointer.has_value()) {
             return authorizeFromFreshAuthWallet("genesis: no USER ContinuID pointer");
         }
-
-        // The pointer wallet's OTS version is the one its ledger address was derived at
-        const std::optional<int> pointerOtsVersion = pointer->walletAddress.empty()
-            ? std::optional<int>(pImpl_->config.otsVersion)
-            : Wallet::detectOtsVersion(sec, "USER", pointer->position, pointer->walletAddress, pImpl_->config.otsVersion);
-        if (!pointerOtsVersion.has_value()) {
-            return authorizeFromFreshAuthWallet("the ContinuID pointer's address is not this secret's USER wallet");
+        // The pointer's key is spent by a molecule the ledger rejected without moving the pointer: the
+        // fallback below is all that is left.
+        const auto earlier = SigningRecord::instance().at(getBundle(), pointer->position);
+        if (earlier.has_value() && earlier->verdict == Verdict::Rejected) {
+            return authorizeFromFreshAuthWallet("the molecule signed at the ContinuID pointer was rejected");
         }
-        Wallet pointerWallet(sec, "USER", pointer->position, 64, mlKem, pointerOtsVersion.value());
 
-        auto result = proposeAuthorization(pointerWallet);
-        if (result->isAuthorized()) {
+        auto login = authorizeFrom(pointer.value(), cell, encrypt);
+        if (login->isAuthorized()) {
             log("INFO", "Authorization token issued from the ContinuID pointer (USER wallet at position "
                 + pointer->position + ")");
-            return result;
         }
-
-        // Only a validator rejection falls back; a transport failure is returned as it is. The
-        // fallback runs ONCE (testnet allows 3 auths/min/IP, so one login sends at most two
+        // Only a validator rejection falls back; an unknown outcome or a failure is returned as it
+        // is. The fallback runs ONCE (testnet allows 3 auths/min/IP, so one login sends at most two
         // authorization molecules) and its outcome, rejection included, is returned unchanged.
-        response::ResponseProposeMolecule verdict;
-        verdict.setData(result->getData());
-        if (result->getError().has_value() || verdict.getStatus().empty() || verdict.isAccepted()) {
-            return result;
+        const nlohmann::json reply = login->getData();
+        const auto* verdict = reply.is_object() && reply.contains("ProposeMolecule") ? &reply["ProposeMolecule"] : nullptr;
+        if (login->isOutcomeUnknown() || verdict == nullptr || stringField(*verdict, "status") != "rejected") {
+            return login;
         }
-        log("WARN", "Pointer-signed authorization rejected (" + verdict.getRejectionReason()
-            + "); falling back once to a fresh AUTH wallet");
+        log("WARN", "Falling back once to a fresh AUTH wallet");
         return authorizeFromFreshAuthWallet("fallback after the pointer-signed login was rejected");
     });
 }

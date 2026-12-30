@@ -227,6 +227,49 @@ response.
   client->switchEncryption(true);   // ML-KEM encrypted transport for the session
   ```
 
+### When a write is lost, refused or cannot be sent
+
+Every signed molecule is sent once; the client never retries a write by itself. `isSuccess()`,
+`isAccepted()` and `isCreated()` are true only for an accepted molecule, and `getError()` says what
+happened otherwise. If the connection drops, times out or returns something unusable, the molecule
+may still be on the ledger: `isOutcomeUnknown()` is then true and the response carries a recovery
+handle. A write the validator refused before executing it (HTTP 400, 401, 403, 404, 413 or 429, for
+example an expired session or a rate limit) carries one too, and so does one that was signed but
+could not be sent, because the node was unreachable. So does a rejection, for the case that its reason
+was temporary (the validator was catching up or out of storage, or the cell was inactive).
+
+```cpp
+auto meta = client->createMeta("Pokemon", "Charizard", {{"type", "fire"}}).get();
+if (const auto* handle = meta->getRecoveryHandle()) {     // lost, rejected, refused or not sent
+    saveProtected(handle->serialize());                   // your storage: it contains a secret
+    auto resolved = client->resolveOutcome(*handle).get();
+    if (resolved.outcome == knishio::MoleculeOutcome::Unknown) {
+        auto again = client->resubmit(*handle).get();     // the identical signed molecule, once
+    }
+}
+```
+
+`resolveOutcome` returns `Accepted`, `Rejected`, `Pending` (ask again later) or `Unknown`, which is
+not a rejection. It needs no session, so it also settles a lost login; after an accepted login call
+`requestAuthToken` again for a token. After a restart, restore the handle with
+`knishio::RecoveryHandle::deserialize(text)`. `resubmit` works without a session too: call
+`setSecret` first, and `requestAuthToken` afterwards.
+
+A signature spends its one-time signing position, whatever happens to the molecule afterwards. As
+long as the process runs, no client in it signs another molecule there, even if calls run at the same
+time or several clients use the same secret: after a refusal or a failed connection, use `resubmit`;
+after a rejection, just write again, because the ledger normally moves on to a new position. As long
+as the validator still reports the spent position, writes return an error with the earlier molecule's
+handle and nothing is signed. When an operation throws after signing,
+`knishio::recoveryHandleOf(exception)` returns the handle.
+
+This record is kept in memory only. Other processes that use the same secret, and this process after a
+restart, do not know about a signed molecule: use one process per secret, and store the handle of
+every undecided molecule. A molecule you sign yourself, outside the client, is known only once you
+submit it through a client.
+
+A write whose ContinuID head cannot be read throws `knishio::ContinuIdException`; nothing is signed.
+
 ## The Granular Way: Building Molecules
 
 `createMolecule()` returns a molecule whose source wallet is the USER wallet at your bundle's

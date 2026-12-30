@@ -1457,29 +1457,53 @@ void Molecule::checkIsotopes(const Molecule &molecule)
 	}
 }
 
-void Molecule::check(const Molecule &molecule)
+namespace {
+
+void requireContinuId(const Molecule &molecule)
 {
 	if (molecule.atoms.empty()) {
 		throw AtomsNotFoundException();
 	}
-	if (!verifyContinuId(molecule)) {
+	if (!Molecule::verifyContinuId(molecule)) {
 		throw AtomsNotFoundException("Check::continuId() - Molecule is missing required ContinuID Atom!");
 	}
-	if (!verifyMolecularHash(molecule)) {
-		throw std::runtime_error("Molecule validation failed");
-	}
-	// Throws SignatureMalformedException / SignatureMismatchException unchanged
-	verifyOts(molecule);
-	checkIsotopes(molecule);
+}
+
+// verifyTokenIsotopeV() for a molecule that need not be signed yet.
+bool valuesBalance(const Molecule &molecule);
+
+void requireConservation(const Molecule &molecule)
+{
 	bool tokenValid = false;
 	try {
-		tokenValid = verifyTokenIsotopeV(molecule);
+		tokenValid = valuesBalance(molecule);
 	} catch (const std::exception&) {
 		tokenValid = false;
 	}
 	if (!tokenValid) {
 		throw std::runtime_error("Molecule validation failed");
 	}
+}
+
+} // namespace
+
+void Molecule::checkUnsigned(const Molecule &molecule)
+{
+	requireContinuId(molecule);
+	checkIsotopes(molecule);
+	requireConservation(molecule);
+}
+
+void Molecule::check(const Molecule &molecule)
+{
+	requireContinuId(molecule);
+	if (!verifyMolecularHash(molecule)) {
+		throw std::runtime_error("Molecule validation failed");
+	}
+	// Throws SignatureMalformedException / SignatureMismatchException unchanged
+	verifyOts(molecule);
+	checkIsotopes(molecule);
+	requireConservation(molecule);
 }
 
 /**
@@ -1923,11 +1947,13 @@ bool Molecule::verifyCrossIsotopeConservation(const Molecule &molecule)
 
 bool Molecule::verifyTokenIsotopeV(const Molecule &molecule)
 {
-	if (molecule.atoms.empty() || molecule.molecularHash.empty())
-	{
-		return false;
-	}
+	return !molecule.atoms.empty() && !molecule.molecularHash.empty() && valuesBalance(molecule);
+}
 
+namespace {
+
+bool valuesBalance(const Molecule &molecule)
+{
 	// Cross-isotope (buffer-family) molecules carry the balancing weight on B/F atoms, so the V-only
 	// sum below is non-zero by construction and must be skipped. But skipping it is only sound if
 	// something else enforces conservation over the combined set.
@@ -1941,7 +1967,7 @@ bool Molecule::verifyTokenIsotopeV(const Molecule &molecule)
 		[](const Atom &a){ return a.isotope == "B" || a.isotope == "F"; });
 	if (hasCrossIsotope)
 	{
-		return verifyCrossIsotopeConservation(molecule);
+		return Molecule::verifyCrossIsotopeConservation(molecule);
 	}
 
 	// summ of V-isotope values for each token should be 0
@@ -1995,6 +2021,8 @@ bool Molecule::verifyTokenIsotopeV(const Molecule &molecule)
 
 	return true;
 }
+
+} // namespace
 
 /**
   * Accept a string of letters and numbers, and outputs a collection of decimals representing each

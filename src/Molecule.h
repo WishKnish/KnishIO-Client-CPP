@@ -96,6 +96,9 @@ public:
 	// token as atoms[0], no negative value or self-transfer after atoms[0], V-only conservation).
 	// Throws knishio::MoleculeException naming the rule that failed. Part of verify() and check().
 	static void checkIsotopes(const Molecule &molecule);
+	// The part of check() that needs no signature: the ContinuID atom, checkIsotopes() and
+	// conservation. Run before signing, so that invalid input does not spend a one-time key.
+	static void checkUnsigned(const Molecule &molecule);
 	// Pre-submit check (contract 9.7) of a signed molecule: throws AtomsNotFoundException when the
 	// molecule has no atoms or lacks its ContinuID atom (JS AtomsMissingException),
 	// std::runtime_error when the hash or conservation do not verify, and verifyOts()'s

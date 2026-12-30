@@ -92,6 +92,16 @@ public:
 };
 
 /**
+ * Thrown when the bundle's ContinuID head could not be read, so nothing was signed or sent. A
+ * bundle without a head is not an error: the validator answers that with an explicit null.
+ */
+class ContinuIdException : public KnishIOException {
+public:
+    explicit ContinuIdException(const std::string& message)
+        : KnishIOException("ContinuID Error: " + message) {}
+};
+
+/**
  * Exception thrown when validation fails
  */
 class ValidationException : public KnishIOException {

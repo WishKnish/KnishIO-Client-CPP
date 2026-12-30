@@ -166,8 +166,7 @@ private:
                 const bool buffer = vars.contains("type") && vars["type"] == "buffer";
                 reply = json{{"data", {{"Balance", buffer ? buffer_ : regular_}}}}.dump();
             } else if (query.find("ProposeMolecule") != std::string::npos) {
-                ++proposals_;
-                json pm = {{"molecularHash", "stub-hash-" + std::to_string(proposals_)},
+                json pm = {{"molecularHash", request["variables"]["molecule"]["molecularHash"]},
                            {"status", "accepted"},
                            {"reason", nullptr},
                            {"createdAt", "0"},
@@ -192,7 +191,6 @@ private:
     json buffer_ = nullptr;
     std::optional<std::string> rawReply_;
     std::string jwt_ = "stub-jwt";
-    int proposals_ = 0;
 };
 
 // A client logged in to its own stub (the login is an AUTH molecule the stub accepts).

@@ -16,14 +16,57 @@ substantiate a detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- `isSuccess()` on a write response is now the same as `isAccepted()` / `isCreated()`. It used to be
+  true for a rejected molecule, for GraphQL errors and, on `createToken`, for every failure. A
+  rejection also sets `getError()`. Query responses are unchanged.
+- Writes are no longer retried: `maxRetries` applies to queries only.
+- HTTP redirects are no longer followed, for queries either: configure the validator's final URL. A
+  redirect used to pass the auth token to the host it named.
+- A login whose ContinuID pointer is malformed, is not a USER wallet of the bundle or is not derived
+  from the secret now returns an error. It used to sign from a fresh AUTH wallet.
+- After a write that could not be sent (connection refused, unknown host) or was refused with HTTP
+  400, 401, 403, 404, 413 or 429 (an expired session, a rate limit), the next write no longer signs a
+  new molecule at the same position: it returns an error. Send the first molecule with `resubmit()`,
+  which also signs in if needed.
+
 ### Added
 
+- Recovery of a write or login that was lost, rejected, refused or could not be sent: `Response::isOutcomeUnknown()` and
+  `getRecoveryHandle()`, `KnishIOClient::resolveOutcome()` (asks the validator, needs no session) and
+  `KnishIOClient::resubmit()` (sends the identical signed molecule once; without a live session it
+  first signs in for that one request, from a fresh AUTH wallet). The handle
+  (`knishio::RecoveryHandle`, `Recovery.h`) can be stored with `serialize()`. It contains a secret,
+  of which only a digest is sent with the molecule (GraphQL `extensions.knishioRecovery`).
+  Validators without recovery support ignore the digest; there `resolveOutcome()` uses the session's
+  `moleculeStatus` if they have it and otherwise reports `Unknown`.
+- `recoveryHandleOf(exception)`: the same handle when an operation throws after signing.
+- `ContinuIdException`, and `GraphQLClient::dispatch()` and `isEncrypted()`.
 - Validator key pin: `Config::validatorKeyFingerprint`, `Builder::validatorKeyFingerprint()` and
   `GraphQLClient::setValidatorKeyFingerprint()` (64 hex characters, the lowercase hex SHA-256 of the
   validator's raw ML-KEM public key, as the validator computes its `kem_fingerprint`). With a pin
   set, `setCipherContext` throws `EncryptedTransportException` for a key that is absent, not
   canonical base64 or of another fingerprint, and the sign-in rethrows it before the token is
   stored. Without it, any key is accepted as before.
+
+### Fixed
+
+- A failed ContinuID read (HTTP error, GraphQL errors, malformed reply, timeout, lost connection) no
+  longer counts as a bundle without a ContinuID: the write throws `ContinuIdException` and signs
+  nothing. Only an explicit null from the validator permits a first write from a fresh position.
+- A mutation is sent once: no retry, no redirect and no resend by libcurl when a reused connection
+  closes. Up to five copies of a write were sent before, and a stored write could be reported as
+  rejected with "already exists". Each mutation opens its own HTTP/1.1 connection for this.
+- A lost or unusable reply to a write is reported as an unknown outcome with the locally computed
+  molecular hash. A pointer-signed login falls back to an AUTH wallet only after a rejection.
+- Within one process, the clients sign at most one molecule with each one-time key, also when two calls
+  run at the same time or two clients use the same secret. Once a client has signed a molecule, no
+  other one is signed at that position as long as the process runs, whether the molecule was accepted,
+  rejected, refused, lost or never sent; the next write signs at the position the validator reports
+  then. Other processes and restarts are not covered: store the recovery handle for them. Invalid input is found
+  before signing (`Molecule::checkUnsigned`), so it spends no position.
+- `createToken` carries the submission's error.
 
 ## [2.5.0] — 2026-12-08
 

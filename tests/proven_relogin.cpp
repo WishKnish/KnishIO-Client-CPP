@@ -10,10 +10,11 @@
  *
  * `requestAuthToken` must therefore: query ContinuId(bundle, token: USER); when it returns a USER
  * wallet with a position P, sign the U molecule with the USER wallet derived from the secret at
- * P (the I atom carries previousPosition = P and a fresh USER remainder); when there is no
- * pointer, a non-USER wallet, or a different address, sign from a fresh AUTH wallet as before;
- * and when the pointer-signed proposal is rejected, fall back to the AUTH path exactly once, so
- * one login sends at most two authorization molecules (testnet allows 3 auths/min/IP).
+ * P (the I atom carries previousPosition = P and a fresh USER remainder); when the validator
+ * answers null (no pointer), sign from a fresh AUTH wallet; when the answer is not a usable USER
+ * wallet of this secret, sign nothing and return the error; and when the pointer-signed proposal
+ * is rejected, fall back to the AUTH path exactly once, so one login sends at most two
+ * authorization molecules (testnet allows 3 auths/min/IP).
  *
  * The client has no transport seam, so the transport is stubbed at the socket: a loopback HTTP
  * server answers the ContinuId query and the ProposeMolecule mutations from a script and records
@@ -212,7 +213,7 @@ private:
                     proposeStatuses_.pop_front();
                 }
                 ++proposalCount_;
-                json pm = {{"molecularHash", "stub-hash-" + std::to_string(proposalCount_)},
+                json pm = {{"molecularHash", request["variables"]["molecule"]["molecularHash"]},
                            {"status", verdict},
                            {"createdAt", "0"}};
                 if (verdict == "accepted") {
@@ -340,11 +341,11 @@ void pointerSignedLogin() {
     check(KnishIO::Molecule::verify(molecule), "Molecule::verify accepts the USER-signed auth molecule");
 }
 
-void authPathWhen(const std::string& label, const json& continuId) {
-    std::cout << "\n" << label << " → one AUTH-signed U molecule (today's path)\n";
+void genesisLogin() {
+    std::cout << "\nGenesis: ContinuId returns null → one AUTH-signed U molecule\n";
     StubValidator stub;
     const std::string secret = knishio::KnishIOClient::generateSecret();
-    stub.setContinuId(continuId.is_null() ? json(nullptr) : continuId);
+    stub.setContinuId(nullptr);
     stub.scriptProposals({"accepted"});
 
     auto client = clientFor(stub);
@@ -359,23 +360,39 @@ void authPathWhen(const std::string& label, const json& continuId) {
     check(result->isAuthorized() && client->isAuthenticated(), "the AUTH token is bound to the session");
 }
 
-void noPointerCases() {
+void refusedWhen(const std::string& label, const std::string& secret, const json& continuId) {
+    std::cout << "\n" << label << " → nothing signed, error returned\n";
+    StubValidator stub;
+    stub.setContinuId(continuId);
+    stub.scriptProposals({"accepted"});
+
+    auto client = clientFor(stub);
+    auto result = client->requestAuthToken(secret, std::nullopt, false).get();
+
+    check(stub.proposals().empty(), "no authorization molecule is proposed",
+          "proposals: " + std::to_string(stub.proposals().size()));
+    check(result->getError().has_value() && !result->isAuthorized() && !client->isAuthenticated(),
+          "the unusable pointer is returned as the authorization error", result->getError().value_or("(no error)"));
+}
+
+void unusablePointerCases() {
+    const std::string secret = knishio::KnishIOClient::generateSecret();
     const std::string other = knishio::KnishIOClient::generateSecret();
     const std::string position = randomPosition();
 
-    authPathWhen("Genesis: ContinuId returns null", nullptr);
-
-    json emptyPosition = userPointer(other, position);
+    json emptyPosition = userPointer(secret, position);
     emptyPosition["position"] = "";
-    authPathWhen("ContinuId returns an empty position", emptyPosition);
+    refusedWhen("ContinuId returns an empty position", secret, emptyPosition);
 
-    json nonUser = userPointer(other, position);
+    json nonUser = userPointer(secret, position);
     nonUser["tokenSlug"] = "AUTH";
-    authPathWhen("ContinuId returns a non-USER wallet", nonUser);
+    refusedWhen("ContinuId returns a non-USER wallet", secret, nonUser);
 
-    // A USER pointer whose address is not the one this secret derives at P (another identity's
-    // wallet): signing there would be rejected, so do not spend an auth on it.
-    authPathWhen("ContinuId returns a USER wallet with a different address", userPointer(other, position));
+    refusedWhen("ContinuId returns another bundle's wallet", secret, userPointer(other, position));
+
+    json otherAddress = userPointer(secret, position);
+    otherAddress["address"] = KnishIO::Wallet(other, "USER", position).address;
+    refusedWhen("ContinuId returns an address this secret does not derive", secret, otherAddress);
 }
 
 void rejectedPointerFallsBackOnce(const std::string& fallbackVerdict) {
@@ -438,7 +455,8 @@ int main() {
     std::cout << "Proven re-login: sign a returning user's auth from the ContinuID pointer\n";
     try {
         pointerSignedLogin();
-        noPointerCases();
+        genesisLogin();
+        unusablePointerCases();
         rejectedPointerFallsBackOnce("accepted");
         rejectedPointerFallsBackOnce("rejected");
         continuIdTransportErrorPropagates();

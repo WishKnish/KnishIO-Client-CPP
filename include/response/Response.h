@@ -9,6 +9,9 @@
 #include "TokenUnit.h"  // src/ is on the include path (CMakeLists include_directories(.../src))
 
 namespace knishio {
+
+struct RecoveryHandle;   // Recovery.h, included by KnishIOClient.h
+
 namespace response {
 
 /**
@@ -58,6 +61,21 @@ public:
     void setError(const std::string& errorMsg) {
         error = errorMsg;
     }
+
+    /**
+     * Whether a signed molecule was sent and this client cannot tell whether the ledger accepted it.
+     * It is neither a success nor a rejection: do not build a replacement, see getRecoveryHandle().
+     * Also true when nothing was signed because an earlier molecule has already used the one-time
+     * signing position; getError() says what became of that molecule and the handle is that one's.
+     */
+    [[nodiscard]] bool isOutcomeUnknown() const noexcept;
+
+    /**
+     * For a molecule that was signed and not accepted (rejected, refused with an HTTP error, not
+     * sent, or of unknown outcome), the molecule's recovery handle for KnishIOClient::resolveOutcome() and resubmit();
+     * otherwise nullptr. Valid as long as this response.
+     */
+    [[nodiscard]] const RecoveryHandle* getRecoveryHandle() const noexcept;
     
 protected:
     nlohmann::json data;                      ///< Raw response data
@@ -162,6 +180,9 @@ private:
  */
 class ResponseCreateToken : public Response {
 public:
+    /** Same as isCreated(): a token that was refused or whose reply was lost is not a success. */
+    [[nodiscard]] bool isSuccess() const noexcept override;
+
     /**
      * Check if token was created successfully
      * @return true if created, false otherwise
@@ -196,6 +217,9 @@ private:
  */
 class ResponseTransferTokens : public Response {
 public:
+    /** Same as isTransferred(). */
+    [[nodiscard]] bool isSuccess() const noexcept override;
+
     /**
      * Check if transfer was successful
      * @return true if successful, false otherwise
@@ -244,15 +268,20 @@ public:
  */
 class ResponseProposeMolecule : public Response {
 public:
+    /** Same as isAccepted(): a refused molecule or a lost reply is not a success. */
+    [[nodiscard]] bool isSuccess() const noexcept override;
+
     /**
-     * Get the molecular hash
+     * Get the molecular hash: with a recovery handle the hash computed before sending, otherwise
+     * the validator's
      * @return Molecular hash
      */
     [[nodiscard]] std::string getMolecularHash() const;
     
     /**
      * Get the molecule status
-     * @return Status string
+     * @return "accepted" or "rejected"; "unknown" without a verdict (isOutcomeUnknown() tells
+     *         whether the molecule may have been stored)
      */
     [[nodiscard]] std::string getStatus() const;
     
